@@ -1,15 +1,20 @@
 #include "cluser_legals_gpu_kernel.h"
 
 #include <cub/cub.cuh>
+#include <math_constants.h>
 #include <thrust/scan.h>
 #include <thrust/transform.h>
-#include <thrust/scan.h>
+#include <thrust/gather.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <thrust/reduce.h>
 #include <cooperative_groups.h>
 #include <cooperative_groups/memcpy_async.h>
 
 namespace cg = cooperative_groups;
 #include <thrust/system/cuda/execution_policy.h>
+#include <thrust/execution_policy.h>
+#include <thrust/tabulate.h>
 
 #include <algorithm>
 #include <limits>
@@ -314,6 +319,8 @@ __global__ void clusterLegalsKernel (
         }
     }
 }
+
+
 struct ThreadWidthDivision {
     int32_t threadWidth{1};
 
@@ -419,19 +426,39 @@ std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
     return ret;
 }
 
+struct RowOffset {
+    int32_t cols;
+    __host__ __device__ int operator()(int row) const { return row * cols; }
+};
 
-// TODO: stub, not implemented yet.
-// Rank clusters by distance + beta * log(legality + eps), returning nProbe IDs per query.
-__global__ void logScaleKernel (
-    int64_t* out,
-    const float* d_clusteredLegals,
-    const float* d_clusterDist,
-    int32_t nQueries,
-    int32_t nList,
-    int32_t nProbe,
-    float beta,
-    float eps) {
-}
+struct ColIdx {
+    int32_t cols;
+    __host__ __device__ int operator()(int i) const { return i % cols; }
+};
+
+struct TopKMap {
+    int nList, k;
+    __host__ __device__ int operator()(int i) const {
+        return (i / k) * nList + (i % k);
+    }
+};
+
+struct ClusterScore {
+    const float* legals;
+    const float* distances;
+    bool alphaZeroed;
+    float beta, eps;
+
+    __device__ float operator()(int i) const {
+        const float distance = distances[i];
+        // Alpha is already applied during clustering. Even alpha=0 retains
+        // the vector distance; plain IVF does not apply predicate routing.
+        if (alphaZeroed && beta == 0.0f) return distance;
+        const float legal = legals[i];
+        if (legal <= 0.0f) return -CUDART_INF_F;
+        return distance + (beta == 0.0f ? 0.0f : beta * logf(legal + eps));
+    }
+};
 
 std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
     std::vector<const PromiseData*> blockingPromises,
@@ -440,20 +467,54 @@ std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
     int32_t nQueries,
     int32_t nList,
     int32_t nProbe,
+    bool alphaZeroed,
     float beta,
     float eps) {
-    const int64_t count = static_cast<int64_t>(nQueries) * nProbe;
-    const size_t totalSize = static_cast<size_t>(count) * sizeof(int64_t);
+    const int64_t resultSize = static_cast<int64_t>(nQueries) * nProbe;
+    const int64_t bufferSize = static_cast<int64_t>(nQueries) * nList;
+    // CUB's segmented-sort interface and its offsets use signed int counts.
+    if (bufferSize > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("GPU ranking matrix exceeds the CUB item limit");
+    }
+    const size_t totalSize = static_cast<size_t>(resultSize) * sizeof(int64_t);
     auto extendedPromise = funnelStreams(blockingPromises);
     auto ret = std::make_shared<GpuPromiseData>(totalSize, extendedPromise);
     const cudaStream_t stream = extendedPromise.get();
 
-    if (count > 0) {
-        constexpr int32_t threadsPerBlock = 256;
-        const int64_t blocks = (count + threadsPerBlock - 1) / threadsPerBlock;
-        logScaleKernel<<<static_cast<unsigned int>(blocks), threadsPerBlock, 0, stream>>>(
-            static_cast<int64_t*>(ret->getData()), d_clusteredLegals, d_clusterDist,
-            nQueries, nList, nProbe, beta, eps);
+    if (resultSize > 0) {
+        // Pointer offsets below count elements, while allocation sizes count bytes.
+        // Promise-owned scratch is released on this stream, including on errors.
+        const size_t scratchBytes = static_cast<size_t>(bufferSize) *
+                                    (2 * sizeof(float) + 2 * sizeof(int32_t));
+        GpuPromiseData scratch(scratchBytes, extendedPromise);
+        float* scores = static_cast<float*>(scratch.getData());
+        float* scoreScratch = scores + bufferSize;
+        int32_t* indices = reinterpret_cast<int32_t*>(scoreScratch + bufferSize);
+        int32_t* indexScratch = indices + bufferSize;
+
+        const auto policy = thrust::cuda::par_nosync.on(stream);
+        const auto first = thrust::counting_iterator<int>(0);
+        thrust::transform(policy, first, first + bufferSize, scores,
+                          ClusterScore{d_clusteredLegals, d_clusterDist,
+                                       alphaZeroed, beta, eps});
+        thrust::tabulate(policy, indices, indices + bufferSize, ColIdx{nList});
+        auto offsets = thrust::make_transform_iterator(first, RowOffset{nList});
+        cub::DoubleBuffer<float> keys(scores, scoreScratch);
+        cub::DoubleBuffer<int32_t> vals(indices, indexScratch);
+        size_t sortBytes = 0;
+        checkGpuStatus(cub::DeviceSegmentedRadixSort::SortPairsDescending(
+            nullptr, sortBytes, keys, vals, static_cast<int>(bufferSize),
+            nQueries, offsets, offsets + 1, 0, 32, stream));
+        GpuPromiseData sortScratch(std::max(size_t{1}, sortBytes), extendedPromise);
+        checkGpuStatus(cub::DeviceSegmentedRadixSort::SortPairsDescending(
+            sortScratch.getData(), sortBytes, keys, vals, static_cast<int>(bufferSize),
+            nQueries, offsets, offsets + 1, 0, 32, stream));
+
+        // CUB may leave the sorted IDs in either side of the double buffer.
+        // Gather also widens the column IDs to the public int64 result dtype.
+        auto map = thrust::make_transform_iterator(first, TopKMap{nList, nProbe});
+        thrust::gather(policy, map, map + resultSize, vals.Current(),
+                       static_cast<int64_t*>(ret->getData()));
         checkGpuStatus(cudaGetLastError());
     }
 

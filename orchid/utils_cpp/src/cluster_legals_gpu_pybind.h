@@ -614,6 +614,7 @@ inline py::tuple get_top_rankings_out_py (
     int32_t n_queries,
     int32_t n_list,
     int32_t n_probe,
+    bool alpha_zeroed,
     float beta,
     float eps) {
     if (n_queries < 0) throw py::value_error("n_queries must be nonnegative");
@@ -628,11 +629,20 @@ inline py::tuple get_top_rankings_out_py (
         throw py::value_error("clustered_legals and cluster_dist must contain n_queries * n_list elements");
     }
 
+    if (n_queries == 0) {
+        py::object loop = py::module_::import("asyncio").attr("get_running_loop")();
+        auto rankings = loop.attr("create_future")();
+        rankings.attr("set_result")(py::array_t<int64_t>(0));
+        auto timestamp = loop.attr("create_future")();
+        timestamp.attr("set_result")(0.0f);
+        return py::make_tuple(rankings, timestamp);
+    }
+
     auto result = get_top_rankings_gpu_impl(
         detail::gatherPromises({&clustered_legals, &cluster_dist}),
         static_cast<const float*>(buffer.m_data),
         static_cast<const float*>(distances.m_data),
-        n_queries, n_list, n_probe, beta, eps);
+        n_queries, n_list, n_probe, alpha_zeroed, beta, eps);
     return py::make_tuple(
         detail::makeReadbackFuture(result, detail::convertSpanData<int64_t>),
         detail::makeTimeStampFuture(result->getEndTimeStamp()));
@@ -708,6 +718,7 @@ inline py::tuple get_top_rankings_out_py (
     int32_t n_queries,
     int32_t n_list,
     int32_t n_probe,
+    bool alpha_zeroed,
     float beta,
     float eps) {
     throw std::runtime_error("GPU backend not compiled");
@@ -742,5 +753,6 @@ inline void addGpuModule(py::module_ &m) {
     m.def("get_top_rankings", &get_top_rankings_out_py,
           py::arg("clustered_legals"), py::arg("cluster_dist"),
           py::arg("n_queries"), py::arg("n_list"), py::arg("n_probe"),
+          py::arg("alpha_zeroed"),
           py::arg("beta"), py::arg("eps") = 1e-9f);
 }

@@ -157,5 +157,6 @@ std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
     int32_t nQueries,
     int32_t nList,
     int32_t nProbe,
+    bool alphaZeroed,
     float beta,
     float eps);

@@ -130,16 +130,18 @@ def get_top_rankings(
     n_queries: int,
     n_list: int,
     n_probe: int,
+    alpha_zeroed: bool,
     beta: float,
     eps: float = 1e-9,
 ) -> tuple[asyncio.Future, asyncio.Future]:
     """Return futures for CPU cluster IDs and the readback completion timestamp.
 
-    The native CUDA ranking kernel is currently a stub.
+    Scores combine vector distance and beta*log(legality + eps). Empty
+    clusters are excluded except for plain IVF (alpha_zeroed and beta=0).
     """
     return gpu.get_top_rankings(
         clustered_legals, cluster_dist, int(n_queries), int(n_list),
-        int(n_probe), float(beta), float(eps),
+        int(n_probe), bool(alpha_zeroed), float(beta), float(eps),
     )
 
 

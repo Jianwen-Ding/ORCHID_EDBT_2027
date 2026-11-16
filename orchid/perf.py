@@ -283,9 +283,10 @@ async def main():
     if warmup < 0:
         raise ValueError("warmup must be non-negative")
 
+    alpha_zeroed = args.alpha == 0.0
     beta = args.beta
     method = (
-        "pre-filter" if flat else "orchid" if args.alpha != 0.0
+        "pre-filter" if flat else "orchid" if not alpha_zeroed
         else "orchid-p" if beta != 0.0 else "ivf"
     )
     vec_zarr = dataset.vec_zarr
@@ -351,7 +352,7 @@ async def main():
 
     with task("Clustering setup (total)", verbose=True):
         svd_mask = None
-        if args.sig_dims > 0 and args.alpha != 0.0:
+        if args.sig_dims > 0 and not alpha_zeroed:
             svd_mask = load_svd_mask(
                 pred_zarr, sample_queries=args.sample_queries, task=task
             )
@@ -555,7 +556,7 @@ async def main():
                     cluster_dis = qi_t @ centroids_t.T
 
                     # Create GPU Alternative here (Bitmap -> Cluster percentage legal)
-                    if args.alpha != 0.0 or beta != 0.0:
+                    if not alpha_zeroed or beta != 0.0:
                         if use_gpu:
                             out_legals_batch_span, _ = cluster_legals_gpu(
                                 mi,
@@ -576,22 +577,21 @@ async def main():
                                 threads=0,
                             )
                     # Ideally pull cpu from gpu here
-                    if use_gpu:
-                        if args.alpha != 0.0 or beta != 0.0:
-                            gpu.upload(cluster_dist_span := gpu.prep(
-                                np.ascontiguousarray(cluster_dis.cpu().numpy(), dtype=np.float32)
-                            ))
-                            rankings_future, end_predicate_stamp = get_top_rankings(
-                                out_legals_batch_span, cluster_dist_span,
-                                size, n_lists, n_probe, beta,
-                            )
-                            rankings_adj = torch.from_numpy(np.asarray(
-                                await rankings_future
-                            ).reshape(size, n_probe))
-                        else:
-                            rankings_adj = select_topk(cluster_dis)
+                    if use_gpu and (not alpha_zeroed or beta != 0.0):
+                        gpu.upload(cluster_dist_span := gpu.prep(
+                            np.ascontiguousarray(cluster_dis.cpu().numpy(), dtype=np.float32)
+                        ))
+                        cluster_scoring_time = perf_counter() - stage_start
+                        stage_start = perf_counter()
+                        rankings_future, end_predicate_stamp = get_top_rankings(
+                            out_legals_batch_span, cluster_dist_span,
+                            size, n_lists, n_probe, alpha_zeroed, beta, eps=0.0,
+                        )
+                        rankings_adj = torch.from_numpy(np.asarray(
+                            await rankings_future
+                        ).reshape(size, n_probe))
                     else:
-                        if args.alpha != 0.0 or beta != 0.0:
+                        if not alpha_zeroed or beta != 0.0:
                             pred_term = predicate_log_scores(
                                 out_legals_batch[:size],
                                 beta,
@@ -603,16 +603,14 @@ async def main():
                         else:
                             cluster_scores = cluster_dis
                         cluster_scoring_time = perf_counter() - stage_start
-
+                        stage_start = perf_counter()
                         rankings_adj = select_topk(cluster_scores)
-
-                    stage_start = perf_counter()
                     cluster_rank_time = perf_counter() - stage_start
 
                     stage_start = perf_counter()
                     Dq_t = torch.gather(cluster_dis, 1, rankings_adj)
                     Iq = np.ascontiguousarray(rankings_adj.cpu().numpy())
-                    if args.alpha != 0.0 or beta != 0.0:
+                    if not alpha_zeroed or beta != 0.0:
                         Iq = exclude_empty_probes(Iq, out_legals_batch[:size])
                     Dq = np.ascontiguousarray(Dq_t.cpu().numpy())
                 else:

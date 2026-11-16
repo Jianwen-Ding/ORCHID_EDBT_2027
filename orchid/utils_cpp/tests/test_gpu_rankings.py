@@ -1,0 +1,69 @@
+"""Check segmented GPU rankings against the CPU routing score contract."""
+
+import unittest
+
+import numpy as np
+
+from utils_cpp import get_top_rankings, gpu
+
+
+class GpuRankingsTest(unittest.IsolatedAsyncioTestCase):
+    def upload(self, values):
+        try:
+            span = gpu.prep(np.ascontiguousarray(values, dtype=np.float32))
+            gpu.upload(span)
+            return span
+        except RuntimeError as error:
+            if "GPU backend not compiled" in str(error):
+                self.skipTest("GPU backend not compiled")
+            raise
+
+    async def check_rankings(self, legals, distances, k, alpha_zeroed, beta):
+        rows, cols = distances.shape
+        # Separate uploads exercise synchronization between the input streams.
+        legal_span, distance_span = self.upload(legals), self.upload(distances)
+        scores = distances.copy()
+        if not (alpha_zeroed and beta == 0):
+            if beta != 0:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    scores += np.float32(beta) * np.log(legals)
+            scores[legals <= 0] = -np.inf
+        expected = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+        for _ in range(2):
+            result, timestamp = get_top_rankings(
+                legal_span, distance_span, rows, cols, k, alpha_zeroed, beta, eps=0.0)
+            actual = np.asarray(await result)
+            self.assertEqual(actual.dtype, np.dtype(np.int64))
+            self.assertEqual(actual.size, rows * k)
+            np.testing.assert_array_equal(actual.reshape(rows, k), expected)
+            self.assertGreaterEqual(await timestamp, 0.0)
+
+    async def test_rectangular_batches_and_full_topk(self):
+        rng = np.random.default_rng(42)
+        for rows, cols, k in [(1, 1, 1), (2, 7, 3), (9, 3, 3),
+                              (3, 129, 65), (5, 257, 257)]:
+            legals = rng.uniform(0.01, 1, (rows, cols)).astype(np.float32)
+            legals[:, ::3] = 0
+            distances = rng.standard_normal((rows, cols), dtype=np.float32)
+            for alpha_zeroed, beta in [(False, 0.0), (False, 2.0),
+                                       (True, 2.0), (True, -1.0), (True, 0.0)]:
+                with self.subTest(rows=rows, cols=cols, k=k,
+                                  alpha_zeroed=alpha_zeroed, beta=beta):
+                    await self.check_rankings(legals, distances, k, alpha_zeroed, beta)
+
+    async def test_ties_keep_ascending_cluster_ids(self):
+        await self.check_rankings(np.ones((3, 7), np.float32),
+                                  np.zeros((3, 7), np.float32), 5, False, 1.0)
+
+    async def test_zero_legality_cannot_displace_eligible_probes(self):
+        await self.check_rankings(np.array([[0, 1e-12, 1]], np.float32),
+                                  np.array([[1000, 10, -100]], np.float32),
+                                  2, True, 0.1)
+
+    async def test_empty_batch(self):
+        await self.check_rankings(np.empty((0, 7), np.float32),
+                                  np.empty((0, 7), np.float32), 3, False, 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
