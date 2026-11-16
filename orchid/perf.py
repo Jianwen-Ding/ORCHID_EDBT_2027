@@ -764,6 +764,9 @@ async def main():
                     num_queries=num_queries, batch_size=B,
                     measured_passes=len(measurement.iteration_qps),
                     warmup=warmup, k=k,
+                    gpu_cluster_ranking=(
+                        use_gpu and not flat and (not alpha_zeroed or beta != 0.0)
+                    ),
                 ),
                 flush=True,
             )
