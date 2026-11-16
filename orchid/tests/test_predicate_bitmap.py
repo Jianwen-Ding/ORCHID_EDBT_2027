@@ -103,14 +103,14 @@ class PredicateGpuArgumentsTest(unittest.TestCase):
         bitmap = np.array([129, 0, 4], dtype=np.uint8)
         spans = tuple(object() for _ in range(4))
         api = Mock()
-        api.gpu_prep.side_effect = spans
-        api.predicate_results_to_bitmap.return_value = (object(), None)
+        api.prep.side_effect = spans
+        api.predicate_results_to_bitmap.return_value = Mock()
         with patch("predicate_index.gpu", api):
             result = materialize_results_gpu(
                 [PostingList(ids), PackedBitmap(bitmap), PostingList(np.empty(0, dtype=np.uint32))],
                 19,
             )
-        inputs = [call.args[0] for call in api.gpu_prep.call_args_list]
+        inputs = [call.args[0] for call in api.prep.call_args_list]
         mask_queries = api.predicate_results_to_bitmap.call_args.args[4]
         self.assertIs(inputs[0][0], ids)
         self.assertIs(inputs[3][0], bitmap)
@@ -123,7 +123,11 @@ class PredicateGpuArgumentsTest(unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
         api.upload.assert_called_once_with(*spans)
         api.predicate_results_to_bitmap.assert_called_once_with(*spans, mask_queries, 3, 19)
-        self.assertIs(result, api.predicate_results_to_bitmap.return_value)
+        self.assertEqual(result, (
+            api.predicate_results_to_bitmap.return_value,
+            api.upload.return_value.get_start_time_stamp.return_value,
+            api.predicate_results_to_bitmap.return_value.promise.get_end_time_stamp.return_value,
+        ))
 
     def test_missing_groups_have_typed_empty_buffers(self) -> None:
         for results in ([], [PostingList(np.array([2], dtype=np.uint32))],
@@ -131,10 +135,10 @@ class PredicateGpuArgumentsTest(unittest.TestCase):
             with self.subTest(results=results):
                 api = Mock()
                 spans = tuple(object() for _ in range(4))
-                api.gpu_prep.side_effect = spans
+                api.prep.side_effect = spans
                 with patch("predicate_index.gpu", api):
                     materialize_results_gpu(results, 19)
-                inputs = [call.args[0] for call in api.gpu_prep.call_args_list]
+                inputs = [call.args[0] for call in api.prep.call_args_list]
                 for index, dtype in ((0, np.uint32), (3, np.uint8)):
                     if isinstance(inputs[index], np.ndarray):
                         self.assertEqual(inputs[index].size, 0)
