@@ -1,4 +1,4 @@
-#include "cluser_legals_gpu_kernel.h"
+#include "utils_gpu.h"
 
 #include <cub/cub.cuh>
 #include <math_constants.h>
@@ -20,179 +20,6 @@ namespace cg = cooperative_groups;
 #include <limits>
 #include <stdexcept>
 #include <utility>
-
-// Used to synchronize timestamps
-static std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> g_earliestEvent;
-
-void StreamCapsule::sync() const {
-    checkGpuStatus(cudaStreamSynchronize(get()));
-}
-
-StreamCapsule::StreamCapsule() {
-    cudaStream_t stream = nullptr;
-    checkGpuStatus(cudaStreamCreate(&stream));
-    m_stream.reset(stream, [](cudaStream_t s) { cudaStreamDestroy(s); });
-}
-
-// Funnels a number of promises into a single Gpu stream.
-static StreamCapsule funnelStreams(const std::vector<const PromiseData*>& promises) {
-    if (promises.empty()) {
-        return StreamCapsule();
-    }
-    StreamCapsule extendedStream = promises.front()->getStream();
-    for (int i = 1 ; i < promises.size() ; i++) {
-        promises[i]->makeStreamWait(extendedStream);
-    }
-    return extendedStream;
-}
-PromiseData::PromiseData(size_t size, StreamCapsule stream)
-    : m_size(size), m_stream(std::move(stream)) {
-    if (m_size == 0) {
-        throw std::runtime_error("Promise can't hold no information whatsoever");
-    }
-
-    cudaEvent_t event = nullptr;
-    checkGpuStatus(cudaEventCreate(&event));
-    m_startEvent.reset(event, [](cudaEvent_t e) { cudaEventDestroy(e); });
-
-    checkGpuStatus(cudaEventRecord(event, m_stream.get()));
-
-    if (g_earliestEvent.get() == nullptr) {
-        g_earliestEvent = m_startEvent;
-        checkGpuStatus(cudaEventSynchronize(g_earliestEvent.get()));
-    }
-}
-
-PromiseData::~PromiseData() = default;
-
-ReadbackPromiseData::ReadbackPromiseData(size_t size, StreamCapsule stream)
-    : PromiseData(size, std::move(stream)) {
-    if (m_size != 0) {
-        checkGpuStatus(cudaMallocHost(&m_data, roundToAlignment(m_size)));
-    }
-}
-
-ReadbackPromiseData::~ReadbackPromiseData() {
-    if (m_data) {
-        cudaFreeHost(m_data);
-    }
-}
-
-void ReadbackPromiseData::uploadGpuDataAsync(const void* d_data, size_t size, size_t offset) {
-    if (size != 0) {
-        void* h_destination = static_cast<uint8_t*>(m_data) + offset;
-        checkGpuStatus(cudaMemcpyAsync(h_destination, d_data, size,
-                                       cudaMemcpyDeviceToHost, m_stream.get()));
-    }
-}
-
-GpuPromiseData::GpuPromiseData(size_t size, StreamCapsule stream)
-    : PromiseData(size, std::move(stream)) {
-    checkGpuStatus(cudaMallocAsync(&m_data, roundToAlignment(m_size), m_stream.get()));
-
-}
-GpuPromiseData::~GpuPromiseData() {
-    cudaFreeAsync(m_data, m_stream.get());
-}
-void PromiseData::finalizePromise() {
-    if (m_endEvent) {
-        throw std::runtime_error("Promise can't be finalized multiple times");
-    }
-
-    cudaEvent_t event = nullptr;
-    cudaEventCreate(&event);
-    m_endEvent.reset(event, [](cudaEvent_t e) { cudaEventDestroy(e); });
-    cudaEventRecord(event, m_stream.get());
-}
-const void* PromiseData::getData() const {
-    return m_data;
-}
-void* PromiseData::getData() {
-    return m_data;
-}
-StreamCapsule PromiseData::getStream() const {
-    return m_stream;
-}
-TimeStampData PromiseData::getStartTimeStamp() const {
-    return TimeStampData(m_startEvent);
-}
-TimeStampData PromiseData::getEndTimeStamp() const {
-    if (!m_endEvent) {
-        throw std::runtime_error("Promise must be finalized before reading its end time stamp");
-    }
-    return TimeStampData(m_endEvent);
-}
-size_t PromiseData::getSize() const {
-    return m_size;
-}
-void GpuPromiseData::uploadValueAsync(int value, size_t size, size_t offset) {
-    if (size != 0) {
-        void* d_destination = static_cast<uint8_t*>(m_data) + offset;
-        checkGpuStatus(cudaMemsetAsync(d_destination, value, size, m_stream.get()));
-    }
-}
-void GpuPromiseData::uploadCpuDataAsync(const void* h_data, size_t size, size_t offset) {
-    if (size != 0) {
-        void* d_destination = static_cast<uint8_t*>(m_data) + offset;
-        checkGpuStatus(cudaMemcpyAsync(d_destination, h_data, size,
-                                       cudaMemcpyHostToDevice, m_stream.get()));
-    }
-}
-
-void PromiseData::sync() const {
-    if (m_endEvent) {
-        checkGpuStatus(cudaEventSynchronize(m_endEvent.get()));
-    } else {
-        checkGpuStatus(cudaStreamSynchronize(m_stream.get()));
-    }
-}
-
-void PromiseData::makeStreamWait(StreamCapsule stream) const {
-    if (!m_endEvent) {
-        throw std::runtime_error("Promise must be finalized before another stream can wait on it");
-    }
-    checkGpuStatus(cudaStreamWaitEvent(
-        stream.get(), m_endEvent.get(), 0));
-}
-void PromiseData::makeStreamWait(int64_t stream) const {
-    if (!m_endEvent) {
-        throw std::runtime_error("Promise must be finalized before another stream can wait on it");
-    }
-    checkGpuStatus(cudaStreamWaitEvent(
-        reinterpret_cast<cudaStream_t>(stream), m_endEvent.get(), 0));
-}
-
-std::shared_ptr<const ReadbackPromiseData> GpuPromiseData::collectRawCpuCopy() const {
-    std::shared_ptr<ReadbackPromiseData> result = std::make_shared<ReadbackPromiseData>(m_size, m_stream);
-    result->uploadGpuDataAsync(m_data, m_size, 0);
-    result->finalizePromise();
-    return result;
-}
-
-
-std::shared_ptr<const ReadbackPromiseData> GpuPromiseData::copyToCpu(const void* d_gpuData, size_t size) const {
-    std::shared_ptr<ReadbackPromiseData> result = std::make_shared<ReadbackPromiseData>(size, m_stream);
-    result->uploadGpuDataAsync(d_gpuData, size, 0);
-    result->finalizePromise();
-    return result;
-}
-
-    // std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> m_event;
-
-TimeStampData::TimeStampData(std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> event)
-    : m_event(std::move(event)) {}
-
-void TimeStampData::sync() const {
-    checkGpuStatus(cudaEventSynchronize(m_event.get()));
-}
-
-float TimeStampData::getTimeStamp() const {
-    checkGpuStatus(cudaEventSynchronize(m_event.get()));
-    float ms;
-    checkGpuStatus(cudaEventElapsedTime(&ms, g_earliestEvent.get(), m_event.get()));
-    return ms;
-}
-
 
 // Assigns each thread a chunk of one posting list.
 __global__ void postingListKernel (
@@ -255,71 +82,114 @@ __device__ static inline uint32_t popcount_bytes(const uint8_t* data, int32_t le
   return static_cast<uint32_t>(total);
 }
 
-// TODO: likely horribly optimized
-// Fix later
+// Does nothing for now
+__global__ void setupIterationMasks (
+        int32_t* out,
+        int32_t nQueries,
+        int32_t bytesPerEntry,
+        const int32_t* d_clusterOffsets,
+        const int32_t* d_clusterCounts,
+        int32_t nList,
+        int32_t blockCount
+    ) {
+    
+}
+
+// Block holds a sections
 __global__ void clusterLegalsKernel (
     float* out,
+    // const int32_t* d_blockSizes,
+    // const int32_t* d_iterationData,
     const uint8_t* d_maskPackedBuffer,
     int32_t nQueries,
     int32_t bytesPerEntry,
     const int32_t* d_clusterOffsets,
     const int32_t* d_clusterCounts,
     int32_t nList,
-    int32_t blockCount) {
+    int32_t blocksPerQuery) {
+    // TODO: In progress
+    // Sets up shared memory
+    // auto block = cg::this_thread_block();
+    // extern __shared__ uint8_t d_sharedMem[];
 
-    const int32_t blockQueries = ((nQueries + blockCount - 1) / blockCount);
-    const int32_t blockStart = blockIdx.x * blockQueries;
-    const int32_t blockEnd = cuda::std::min(blockStart + blockQueries, nQueries);
-     
-    const int32_t threadWidth = (nList + blockDim.x - 1)/ blockDim.x;
-    const int32_t threadStart = threadIdx.x * threadWidth;
+    // // Begins loading iteration data into shared memory
+    // cg::memcpy_async(block,
+    //                  reinterpret_cast<int32_t*>(d_sharedMem + (sharedBlockSize * 2)),
+    //                  d_iterationData, 
+    //                  nList * sizeof(int32_t) * 3);
+
+    // // Splits up shared memory into different sections
+    // uint8_t* d_sharedBlock = d_sharedMem;
+    // uint8_t* d_sharedBlock2 = d_sharedBlock + sharedBlockSize;
+    // const int32_t* d_startMasks = reinterpret_cast<int32_t*>(d_sharedBlock2 + sharedBlockSize);
+    // const int32_t* d_endMasks = d_startMasks + nList;
+    // const int32_t* d_iterationSizes = d_endMasks + nList;
+    
+    // Positions block 
+    // const int32_t blockQuery = cub::UpperBound(d_blockSizes, nQueries, blockIdx.x);
+    // const int32_t blockStart = (blockQuery * );
+    // const int32_t blockEnd = cuda::std::min(blockStart + blockQueries, nList);
+
+    // Begins loading relevant data into shared memory
+;
+    // const 
+        
+    const int32_t blockQuery = blockIdx.x / blocksPerQuery;
+    const int32_t blockInQuery = blockIdx.x - (blockQuery * blocksPerQuery);
+
+    const int32_t queryThreadSize = (blocksPerQuery * blockDim.x);
+    const int32_t threadWidth = 
+        (nList + queryThreadSize - 1) / queryThreadSize;
+    const int32_t threadStart = (
+        (blockInQuery * blockDim.x) + threadIdx.x) 
+        * threadWidth;
     const int32_t threadEnd = cuda::std::min(threadStart + threadWidth, nList);
-    for (int32_t q = blockStart; q < blockEnd ; ++q) {
-        const uint8_t* row =
-            d_maskPackedBuffer + static_cast<int64_t>(q) * bytesPerEntry;
-        float* out_row = out + static_cast<int64_t>(q) * nList;
-        for (int32_t c = threadStart; c < threadEnd ; ++c) {
-            int32_t start = d_clusterOffsets[c];
-            int32_t end = d_clusterOffsets[c + 1];
-            if (start >= end) {
-                out_row[c] = 0.0f;
-                continue;
-            }
 
-            int32_t s_byte = start >> 3;
-            int32_t e_byte = end >> 3;
-            int32_t s_bit = start & 7;
-            int32_t e_bit = end & 7;
-
-            uint32_t sum = 0;
-            if (s_byte == e_byte) {
-                uint8_t mask =
-                    static_cast<uint8_t>(((1u << (e_bit - s_bit)) - 1u) << s_bit);
-                sum += static_cast<uint32_t>(__popc(row[s_byte] & mask));
-            } else {
-                if (s_bit != 0) {
-                    uint8_t mask = static_cast<uint8_t>(0xFFu << s_bit);
-                    sum += static_cast<uint32_t>(__popc(row[s_byte] & mask));
-                    s_byte += 1;
-                }
-
-                if (s_byte < e_byte) {
-                    sum += popcount_bytes(row + s_byte, e_byte - s_byte);
-                }
-
-                if (e_bit != 0) {
-                    uint8_t mask = static_cast<uint8_t>((1u << e_bit) - 1u);
-                    sum += static_cast<uint32_t>(__popc(row[e_byte] & mask));
-                }
-            }
-
-            int32_t cnt = d_clusterCounts[c];
-            out_row[c] = cnt > 0 ? static_cast<float>(sum) / static_cast<float>(cnt)
-                                : 0.0f;
+    const uint8_t* row =
+        d_maskPackedBuffer + static_cast<int64_t>(blockQuery) * bytesPerEntry;
+    float* out_row = out + static_cast<int64_t>(blockQuery) * nList;
+    for (int32_t c = threadStart; c < threadEnd ; ++c) {
+        int32_t start = d_clusterOffsets[c];
+        int32_t end = d_clusterOffsets[c + 1];
+        if (start >= end) {
+            out_row[c] = 0.0f;
+            continue;
         }
+
+        int32_t s_byte = start >> 3;
+        int32_t e_byte = end >> 3;
+        int32_t s_bit = start & 7;
+        int32_t e_bit = end & 7;
+
+        uint32_t sum = 0;
+        if (s_byte == e_byte) {
+            uint8_t mask =
+                static_cast<uint8_t>(((1u << (e_bit - s_bit)) - 1u) << s_bit);
+            sum += static_cast<uint32_t>(__popc(row[s_byte] & mask));
+        } else {
+            if (s_bit != 0) {
+                uint8_t mask = static_cast<uint8_t>(0xFFu << s_bit);
+                sum += static_cast<uint32_t>(__popc(row[s_byte] & mask));
+                s_byte += 1;
+            }
+
+            if (s_byte < e_byte) {
+                sum += popcount_bytes(row + s_byte, e_byte - s_byte);
+            }
+
+            if (e_bit != 0) {
+                uint8_t mask = static_cast<uint8_t>((1u << e_bit) - 1u);
+                sum += static_cast<uint32_t>(__popc(row[e_byte] & mask));
+            }
+        }
+
+        int32_t cnt = d_clusterCounts[c];
+        out_row[c] = cnt > 0 ? static_cast<float>(sum) / static_cast<float>(cnt)
+                            : 0.0f;
     }
 }
 
+// __global__ void 
 
 struct ThreadWidthDivision {
     int32_t threadWidth{1};
@@ -416,12 +286,28 @@ std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
     auto ret = std::make_shared<GpuPromiseData>(totalSize, extendedPromise);
     const cudaStream_t stream = extendedPromise.get();
 
-    // One block per query, with the block's threads splitting the clusters.
-    clusterLegalsKernel<<<nQueries, 256, 0, stream>>>(
-        static_cast<float*>(ret->getData()), d_maskPackedBuffer, nQueries, bytesPerEntry,
-        d_clusterOffsets, d_clusterCounts, nList, nQueries);
-    checkGpuStatus(cudaGetLastError());
+    // Gets best fitting number of blocks
+    static int32_t numBlocks = -1;
 
+    // TODO: May want to move out of hot loop
+    if (numBlocks == -1) {
+        // Fetches blocks to use 
+        int device, numSMs, blocksPerSM;
+        int threadsPerBlock = 256;
+        checkGpuStatus(cudaGetDevice(&device));
+        checkGpuStatus(cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, device));
+        checkGpuStatus(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocksPerSM, clusterLegalsKernel, threadsPerBlock, 0));
+        numBlocks = numSMs * blocksPerSM; 
+    }
+
+    const int32_t blocksPerQuery = std::max(1,(nList + numBlocks - 1) / numBlocks);
+    const int32_t totalBlocks = blocksPerQuery * nQueries;
+    // One block per query, with the block's threads splitting the clusters.
+    clusterLegalsKernel<<<totalBlocks, 256, 0, stream>>>(
+        static_cast<float*>(ret->getData()), d_maskPackedBuffer, nQueries, bytesPerEntry,
+        d_clusterOffsets, d_clusterCounts, nList, blocksPerQuery);
+    checkGpuStatus(cudaGetLastError());
     ret->finalizePromise();
     return ret;
 }

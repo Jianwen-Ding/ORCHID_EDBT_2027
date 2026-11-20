@@ -47,7 +47,9 @@ if(NOT UTILS_CPP_ENABLE_GPU STREQUAL "OFF")
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
         enable_language(CUDA)
-        target_sources(_cluster_legals PRIVATE src/cluster_legals_gpu_kernel.cu)
+        target_sources(_cluster_legals PRIVATE
+                       src/cluster_legals_gpu_kernel.cu
+                       src/utils_gpu_interface.cu)
         target_compile_definitions(_cluster_legals PRIVATE ENABLE_GPU=1)
         target_include_directories(_cluster_legals PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         if("${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")

@@ -8,7 +8,7 @@
 #include "cluster_legals_kernels.h"
 #include "predicate_eval_kernels.h"
 #include "topk_kernels.h"
-#include "cluster_legals_gpu_pybind.h"
+#include "utils_gpu_pybind.h"
 
 namespace py = pybind11;
 

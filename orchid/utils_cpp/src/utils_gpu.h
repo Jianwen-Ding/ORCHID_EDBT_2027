@@ -85,6 +85,9 @@ public:
     void makeStreamWait(int64_t stream) const;
 };
 
+// Funnels a number of promises into a single GPU stream.
+StreamCapsule funnelStreams(const std::vector<const PromiseData*>& promises);
+
 // Owns pinned Cpu data that may be in transit from the Gpu.
 class ReadbackPromiseData : public PromiseData {
 public:

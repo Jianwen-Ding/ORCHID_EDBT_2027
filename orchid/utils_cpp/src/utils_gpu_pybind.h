@@ -19,7 +19,7 @@
 #include <utility>
 
 #if defined(ENABLE_GPU)
-#include "cluser_legals_gpu_kernel.h"
+#include "utils_gpu.h"
 #endif
 
 // This represents the interface in which cuda interacts with python programs.
