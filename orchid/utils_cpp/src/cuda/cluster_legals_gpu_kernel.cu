@@ -424,6 +424,39 @@ std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
     return ret;
 }
 
+std::shared_ptr<GpuPromiseData>  mat_mul_gpu_impl (
+    std::vector<const PromiseData*> blockingPromises,
+    const float* d_lhsMat,
+    const float* d_rhsMat,
+    int32_t lhsRows,
+    int32_t rhsCols,
+    int32_t innerDim) {
+    auto extendedPromise = funnelStreams(blockingPromises);
+    auto ret = std::make_shared<GpuPromiseData>(
+        static_cast<size_t>(lhsRows) *
+        static_cast<size_t>(rhsCols) *
+        sizeof(float), extendedPromise);
+
+    const cublasHandle_t cublasHandle = getCublasHandle();
+    checkCublasStatus(cublasSetStream(cublasHandle, extendedPromise.get()));
+
+    // The alpha and beta are set to facilitate based basic mat mul
+    const float alpha = 1;
+    const float beta = 0; 
+
+    float* d_output = static_cast<float*>(ret->getData());
+    checkCublasStatus(cublasSgemm(cublasHandle,
+            CUBLAS_OP_N, CUBLAS_OP_N,
+            rhsCols, lhsRows, innerDim,
+            &alpha,
+            d_rhsMat, rhsCols,
+            d_lhsMat, innerDim,
+            &beta,
+            d_output, rhsCols));
+    finishGpuOperation(*ret, blockingPromises);
+    return ret;
+}
+
 struct RowOffset {
     int32_t cols;
     __host__ __device__ int operator()(int row) const { return row * cols; }

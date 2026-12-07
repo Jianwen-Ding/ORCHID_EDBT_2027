@@ -634,6 +634,37 @@ inline GpuSpan<float> cluster_legals_preordered_packed_gpu_out_py (
     return GpuSpan<float>(result->m_data->getData(), result->m_data->getSize() / sizeof(float), result);
 }
 
+namespace detail {
+    // Validates a score-matrix span without downloading GPU contents.
+    inline const GpuSpan<float>& scoreMatrixBuffer(
+        const GpuSpan<float>& span, const char* name, int32_t n_queries, int32_t n_list) {
+        const auto& buffer = span.getBuffer();
+        const size_t expected = static_cast<size_t>(n_queries) * static_cast<size_t>(n_list);
+        if (buffer.m_size != expected) {
+            throw py::value_error(std::string(name) + " must contain n_queries * n_list elements");
+        }
+        return span;
+    }
+}
+
+inline GpuSpan<float> mat_mul_gpu_out_py(
+    const GpuSpan<float>& lhs_mat,
+    const GpuSpan<float>& rhs_mat,
+    int32_t lhs_rows,
+    int32_t rhs_cols,
+    int32_t inner_dim) {
+    if (lhs_rows < 1 || rhs_cols < 1 || inner_dim < 1) {
+        throw py::value_error("matrix dimensions must be positive");
+    }
+    detail::scoreMatrixBuffer(lhs_mat, "lhs_mat", lhs_rows, inner_dim);
+    detail::scoreMatrixBuffer(rhs_mat, "rhs_mat", inner_dim, rhs_cols);
+
+    auto result = std::make_shared<GpuPromise>(mat_mul_gpu_impl(
+        detail::gatherPromises({&lhs_mat, &rhs_mat}),
+        lhs_mat.getData(), rhs_mat.getData(), lhs_rows, rhs_cols, inner_dim));
+    return GpuSpan<float>(result->m_data->getData(), result->m_data->getSize() / sizeof(float), result);
+}
+
 inline py::tuple get_top_rankings_out_py (
     const GpuSpan<float> clustered_legals,
     const GpuSpan<float> cluster_dist,
@@ -738,6 +769,15 @@ inline GpuSpan<float> cluster_legals_preordered_packed_gpu_out_py (
     throw std::runtime_error("GPU backend not compiled");
 }
 
+inline GpuSpan<float> mat_mul_gpu_out_py(
+    const GpuSpan<float>& lhs_mat,
+    const GpuSpan<float>& rhs_mat,
+    int32_t lhs_rows,
+    int32_t rhs_cols,
+    int32_t inner_dim) {
+    throw std::runtime_error("GPU backend not compiled");
+}
+
 inline py::tuple get_top_rankings_out_py (
     const GpuSpan<float> clustered_legals,
     const GpuSpan<float> cluster_dist,
@@ -781,4 +821,7 @@ inline void addGpuModule(py::module_ &m) {
           py::arg("n_queries"), py::arg("n_list"), py::arg("n_probe"),
           py::arg("alpha_zeroed"),
           py::arg("beta"), py::arg("eps") = 1e-9f);
+    m.def("mat_mul", &mat_mul_gpu_out_py,
+        py::arg("mat_lhs"), py::arg("mat_rhs"),
+        py::arg("lhs_rows"), py::arg("rhs_cols"), py::arg("inner_dim"));
 }

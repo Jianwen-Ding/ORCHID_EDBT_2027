@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from utils_cpp import cluster_legals, cluster_legals_gpu, get_top_rankings, gpu
+from utils_cpp import cluster_legals, cluster_legals_gpu, get_top_rankings, gpu, mat_mul_gpu
 
 
 class GpuRankingsTest(unittest.IsolatedAsyncioTestCase):
@@ -81,6 +81,17 @@ class GpuRankingsTest(unittest.IsolatedAsyncioTestCase):
                 expected = cluster_legals(masks, offsets, counts)
                 actual = np.asarray(await span.collect_to_cpu()).reshape(expected.shape)
                 np.testing.assert_allclose(actual, expected)
+
+    async def test_rectangular_matmul_with_transposed_input(self):
+        self.upload(np.zeros(1, dtype=np.float32))
+        import torch
+
+        left = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+        right = torch.arange(12, dtype=torch.float32).reshape(4, 3).T
+        span, start, end = mat_mul_gpu(left, right)
+        actual = np.asarray(await span.collect_to_cpu()).reshape(2, 4)
+        np.testing.assert_array_equal(actual, (left @ right).numpy())
+        self.assertGreaterEqual(await end, await start)
 
 
 if __name__ == "__main__":

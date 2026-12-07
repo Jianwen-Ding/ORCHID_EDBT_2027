@@ -49,6 +49,15 @@ std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
 
 
 
+// Runs matrix multiplication
+std::shared_ptr<GpuPromiseData>  mat_mul_gpu_impl (
+    std::vector<const PromiseData*> blockingPromises,
+    const float* d_lhsMat,
+    const float* d_rhsMat,
+    int32_t lhsRows,
+    int32_t rhsCols,
+    int32_t innerDim);
+
 std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
     std::vector<const PromiseData*> blockingPromises,
     const float* d_clusteredLegals,

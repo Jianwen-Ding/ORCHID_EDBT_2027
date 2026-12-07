@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from . import _cluster_legals as _impl
+
+if TYPE_CHECKING:
+    import torch
 
 prepare_cluster_order = _impl.prepare_cluster_order
 reorder_mask = _impl.reorder_mask
@@ -124,6 +128,46 @@ def cluster_legals_gpu(
     return (percentage_span, end_stamp)
 
 
+def mat_mul_gpu (
+    mat_lhs: torch.Tensor,
+    mat_rhs: torch.Tensor
+) -> tuple[gpu.float_gpu_span, asyncio.Future, asyncio.Future]:
+    """
+    Does a matmul on two cpu tensors on the gpu.
+
+    Returns resulting gpu tensor and the start and end time stamps of process.
+    """
+
+    import torch
+
+    # Ensures tensor correctness
+    if mat_lhs.device.type != "cpu" or mat_rhs.device.type != "cpu":
+        raise ValueError(f"mat_mul_gpu tensors must be on CPU")
+    if mat_lhs.dtype != torch.float32 or mat_rhs.dtype != torch.float32:
+        raise TypeError(f"mat_mul_gpu tensors must be float32")
+    if mat_lhs.ndim != 2 or mat_rhs.ndim != 2 or mat_lhs.size(1) != mat_rhs.size(0):
+        raise ValueError(f"mat_mul_gpu tensors don't match dimensionally")
+
+    # Uploads matrices to the gpu
+    numpy_mat_lhs = mat_lhs.detach().contiguous().numpy()
+    numpy_mat_rhs = mat_rhs.detach().contiguous().numpy()
+    start_promise = gpu.upload(
+        gpu_mat_lhs := gpu.prep(numpy_mat_lhs),
+        gpu_mat_rhs := gpu.prep(numpy_mat_rhs))
+
+    # Get matrix dimensions and send actually do mat mul
+    lhs_rows = mat_lhs.size(0)
+    rhs_cols = mat_rhs.size(1)
+    inner_dim = mat_lhs.size(1)
+    result_span = gpu.mat_mul(
+        gpu_mat_lhs, gpu_mat_rhs, lhs_rows, rhs_cols, inner_dim)
+
+    # Gets start and end of stamp
+    start_stamp = start_promise.get_start_time_stamp()
+    end_stamp = result_span.promise.get_end_time_stamp()
+
+    return (result_span, start_stamp, end_stamp)
+
 def get_top_rankings(
     clustered_legals: gpu.float_gpu_span,
     cluster_dist: gpu.float_gpu_span,
@@ -220,6 +264,7 @@ __all__ = [
     "evaluate_predicate_conjunctions",
     "ids_to_bitmap",
     "log_scale",
+    "mat_mul_gpu",
     "get_top_rankings",
     "predicate_results_to_bitmap",
     "predicate_results_to_mask",

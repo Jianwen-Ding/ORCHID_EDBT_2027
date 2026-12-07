@@ -21,6 +21,21 @@ namespace cg = cooperative_groups;
 #include <stdexcept>
 #include <utility>
 
+CublasCapsule::CublasCapsule() {
+    checkCublasStatus(cublasCreate(&m_handle));
+}
+CublasCapsule::~CublasCapsule() {
+    cublasDestroy(m_handle);
+}
+cublasHandle_t CublasCapsule::getHandle() const {
+    return m_handle;
+}
+
+cublasHandle_t getCublasHandle() {
+    static thread_local CublasCapsule capsule;
+    return capsule.getHandle();
+}
+
 // Used to synchronize timestamps
 static std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> g_earliestEvent;
 

@@ -12,12 +12,29 @@
 #include <variant>
 #include <functional>
 #include <vector>
+#include <cublas_v2.h>
 
-// cluster_legals_gpu_kernel implements the cuda logic that pybind interfaces with.
+class CublasCapsule {
+private:
+    cublasHandle_t m_handle;
+
+public:
+    CublasCapsule();
+    ~CublasCapsule();
+
+    cublasHandle_t getHandle() const;
+};
+
+cublasHandle_t getCublasHandle();
 
 inline void checkGpuStatus(cudaError_t status) {
     if (status != cudaSuccess) {
         throw std::runtime_error(cudaGetErrorString(status));
+    }
+}
+inline void checkCublasStatus(cublasStatus_t status) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(cublasGetStatusName(status));
     }
 }
 

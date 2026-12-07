@@ -7,6 +7,7 @@ target_include_directories(_cluster_legals PRIVATE
     ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
 )
 target_compile_definitions(_cluster_legals PRIVATE ENABLE_GPU=1)
+target_link_libraries(_cluster_legals PRIVATE CUDA::cublas)
 set_target_properties(_cluster_legals PROPERTIES
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
