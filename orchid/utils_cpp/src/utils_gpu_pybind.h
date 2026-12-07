@@ -665,44 +665,55 @@ inline GpuSpan<float> mat_mul_gpu_out_py(
     return GpuSpan<float>(result->m_data->getData(), result->m_data->getSize() / sizeof(float), result);
 }
 
-inline py::tuple get_top_rankings_out_py (
+inline GpuSpan<float> predicate_log_scores_gpu_out_py (
     const GpuSpan<float> clustered_legals,
     const GpuSpan<float> cluster_dist,
     int32_t n_queries,
     int32_t n_list,
-    int32_t n_probe,
     bool alpha_zeroed,
     float beta,
     float eps) {
     if (n_queries < 0) throw py::value_error("n_queries must be nonnegative");
     if (n_list < 0) throw py::value_error("n_list must be nonnegative");
+    const auto& legals = detail::scoreMatrixBuffer(clustered_legals, "clustered_legals", n_queries, n_list);
+    const auto& distances = detail::scoreMatrixBuffer(cluster_dist, "cluster_dist", n_queries, n_list);
+
+    auto result = std::make_shared<GpuPromise>(predicate_log_scores_gpu_impl(
+        detail::gatherPromises({&clustered_legals, &cluster_dist}),
+        legals.getData(), distances.getData(),
+        n_queries, n_list, alpha_zeroed, beta, eps));
+    return GpuSpan<float>(result->m_data->getData(), result->m_data->getSize() / sizeof(float), result);
+}
+
+inline py::tuple get_top_scores_out_py (
+    const GpuSpan<float> cluster_scores,
+    const GpuSpan<float> cluster_dist,
+    int32_t n_queries,
+    int32_t n_list,
+    int32_t n_probe,
+    bool exclude_invalid) {
+    if (n_queries < 0) throw py::value_error("n_queries must be nonnegative");
     if (n_probe <= 0 || n_probe > n_list) {
         throw py::value_error("n_probe must be in [1, n_list]");
     }
-    const auto& buffer = clustered_legals.getBuffer();
-    const auto& distances = cluster_dist.getBuffer();
-    if (buffer.m_size != static_cast<size_t>(n_queries) * static_cast<size_t>(n_list) ||
-        distances.m_size != buffer.m_size) {
-        throw py::value_error("clustered_legals and cluster_dist must contain n_queries * n_list elements");
+    if (n_list > MaxGpuRankingLists) {
+        throw py::value_error("GPU ranking supports at most 12288 clusters");
     }
+    const auto& scores = detail::scoreMatrixBuffer(cluster_scores, "cluster_scores", n_queries, n_list);
+    const auto& distances = detail::scoreMatrixBuffer(cluster_dist, "cluster_dist", n_queries, n_list);
 
-    if (n_queries == 0) {
-        py::object loop = py::module_::import("asyncio").attr("get_running_loop")();
-        auto rankings = loop.attr("create_future")();
-        rankings.attr("set_result")(py::array_t<int64_t>(0));
-        auto timestamp = loop.attr("create_future")();
-        timestamp.attr("set_result")(0.0f);
-        return py::make_tuple(rankings, timestamp);
-    }
-
-    auto result = get_top_rankings_gpu_impl(
-        detail::gatherPromises({&clustered_legals, &cluster_dist}),
-        static_cast<const float*>(buffer.m_data),
-        static_cast<const float*>(distances.m_data),
-        n_queries, n_list, n_probe, alpha_zeroed, beta, eps);
+    auto result = std::make_shared<GpuPromise>(get_top_scores_gpu_impl(
+        detail::gatherPromises({&cluster_scores, &cluster_dist}),
+        scores.getData(),
+        distances.getData(),
+        n_queries, n_list, n_probe, exclude_invalid));
+    // Ids and distances share one GPU buffer: ids first, then distances.
+    const size_t result_count = static_cast<size_t>(n_probe) * static_cast<size_t>(n_queries);
+    auto* d_result = static_cast<uint8_t*>(result->m_data->getData());
     return py::make_tuple(
-        detail::makeReadbackFuture(result, detail::convertSpanData<int64_t>),
-        detail::makeTimeStampFuture(result->getEndTimeStamp()));
+        GpuSpan<int64_t>(d_result, result_count, result),
+        GpuSpan<float>(d_result + result_count * sizeof(int64_t), result_count, result),
+        detail::makeTimeStampFuture(result->m_data->getEndTimeStamp()));
 }
 
 #else
@@ -778,15 +789,24 @@ inline GpuSpan<float> mat_mul_gpu_out_py(
     throw std::runtime_error("GPU backend not compiled");
 }
 
-inline py::tuple get_top_rankings_out_py (
+inline GpuSpan<float> predicate_log_scores_gpu_out_py (
     const GpuSpan<float> clustered_legals,
     const GpuSpan<float> cluster_dist,
     int32_t n_queries,
     int32_t n_list,
-    int32_t n_probe,
     bool alpha_zeroed,
     float beta,
     float eps) {
+    throw std::runtime_error("GPU backend not compiled");
+}
+
+inline py::tuple get_top_scores_out_py (
+    const GpuSpan<float> cluster_scores,
+    const GpuSpan<float> cluster_dist,
+    int32_t n_queries,
+    int32_t n_list,
+    int32_t n_probe,
+    bool exclude_invalid) {
     throw std::runtime_error("GPU backend not compiled");
 }
 
@@ -816,11 +836,14 @@ inline void addGpuModule(py::module_ &m) {
     m.def("cluster_legals_preordered_packed", &cluster_legals_preordered_packed_gpu_out_py,
           py::arg("mask_packed_buffer"), py::arg("n_queries"), py::arg("n_docs"),
           py::arg("cluster_offsets"), py::arg("cluster_counts"), py::arg("n_list"));
-    m.def("get_top_rankings", &get_top_rankings_out_py,
+    m.def("predicate_log_scores", &predicate_log_scores_gpu_out_py,
           py::arg("clustered_legals"), py::arg("cluster_dist"),
+          py::arg("n_queries"), py::arg("n_list"),
+          py::arg("alpha_zeroed"), py::arg("beta"), py::arg("eps") = 1e-9f);
+    m.def("get_top_scores", &get_top_scores_out_py,
+          py::arg("cluster_scores"), py::arg("cluster_dist"),
           py::arg("n_queries"), py::arg("n_list"), py::arg("n_probe"),
-          py::arg("alpha_zeroed"),
-          py::arg("beta"), py::arg("eps") = 1e-9f);
+          py::arg("exclude_invalid") = false);
     m.def("mat_mul", &mat_mul_gpu_out_py,
         py::arg("mat_lhs"), py::arg("mat_rhs"),
         py::arg("lhs_rows"), py::arg("rhs_cols"), py::arg("inner_dim"));

@@ -22,6 +22,46 @@ namespace cg = cooperative_groups;
 
 // This implements basic predicate kernels 
 
+namespace detail {
+    // Each block owns a single query row of precomputed scores.
+    // nList needs to be smaller than the given size bound
+    template <int32_t ListSizeBound>
+    __global__ void topScoresKernel(
+        const float* d_inputScores,
+        const float* d_inputDistances,
+        int64_t* d_outIndices,
+        float* d_outDistances,
+        int32_t nList,
+        int32_t nProbe,
+        bool excludeInvalid) {
+        using BlockRank = PaddedBlockTopKRadix<ListSizeBound>;
+        extern __shared__ __align__(16) unsigned char scratch[];
+        auto& temp = *reinterpret_cast<typename BlockRank::TempStorage*>(scratch);
+        const size_t queryIdx = blockIdx.x;
+        // Isolates relevant parts of query
+        const float* d_queryInputScores = d_inputScores + queryIdx * nList;
+        const float* d_queryInputDistances = d_inputDistances + queryIdx * nList;
+        int64_t* d_queryOutIndices = d_outIndices + queryIdx * nProbe;
+        float* d_queryOutDistances = d_outDistances + queryIdx * nProbe;
+
+        // Actually sorts
+        float sortedScores[BlockRank::ThreadWidth];
+        int32_t sortedIds[BlockRank::ThreadWidth];
+        BlockRank::sort(d_queryInputScores, nList, temp, sortedScores, sortedIds);
+
+        // Sets the index of any invalid scores to have -1 
+        #pragma unroll
+        for (int i = 0; i < BlockRank::ThreadWidth; ++i) {
+            const int rank = i * DefaultThreadCount + threadIdx.x;
+            if (rank < nProbe) {
+                const int32_t id = sortedIds[i];
+                d_queryOutDistances[rank] = d_queryInputDistances[id];
+                d_queryOutIndices[rank] =
+                    excludeInvalid && sortedScores[i] == -CUDART_INF_F ? -1 : id;
+            }
+        }
+    }
+}
 #endif
 
 std::shared_ptr<GpuPromiseData> predicate_results_to_bitmap_gpu_impl (
@@ -58,13 +98,27 @@ std::shared_ptr<GpuPromiseData>  mat_mul_gpu_impl (
     int32_t rhsCols,
     int32_t innerDim);
 
-std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
+// Scores combine centroid distance and beta*log(legality + eps). Empty clusters
+// score -inf except for plain IVF (alphaZeroed and beta == 0).
+std::shared_ptr<GpuPromiseData> predicate_log_scores_gpu_impl (
     std::vector<const PromiseData*> blockingPromises,
     const float* d_clusteredLegals,
     const float* d_clusterDist,
     int32_t nQueries,
     int32_t nList,
-    int32_t nProbe,
     bool alphaZeroed,
     float beta,
     float eps);
+
+// Writes nProbe int64 cluster ids per query, followed by the matching
+// float centroid distances gathered from d_clusterDist.
+inline constexpr int MaxGpuRankingLists = 12288;
+
+std::shared_ptr<GpuPromiseData> get_top_scores_gpu_impl (
+    std::vector<const PromiseData*> blockingPromises,
+    const float* d_clusterScores,
+    const float* d_clusterDist,
+    int32_t nQueries,
+    int32_t nList,
+    int32_t nProbe,
+    bool exclude_invalid);

@@ -168,26 +168,50 @@ def mat_mul_gpu (
 
     return (result_span, start_stamp, end_stamp)
 
-def get_top_rankings(
+def predicate_log_scores_gpu(
     clustered_legals: gpu.float_gpu_span,
     cluster_dist: gpu.float_gpu_span,
     n_queries: int,
     n_list: int,
-    n_probe: int,
     alpha_zeroed: bool,
     beta: float,
     eps: float = 1e-9,
-) -> tuple[asyncio.Future, asyncio.Future]:
-    """Return futures for CPU cluster IDs and the readback completion timestamp.
+) -> tuple[gpu.float_gpu_span, asyncio.Future]:
+    """Return a GPU span of routing scores and its completion timestamp.
 
     Scores combine vector distance and beta*log(legality + eps). Empty
-    clusters are excluded except for plain IVF (alpha_zeroed and beta=0).
+    clusters score -inf except for plain IVF (alpha_zeroed and beta=0).
     """
-    return gpu.get_top_rankings(
+    score_span = gpu.predicate_log_scores(
         clustered_legals, cluster_dist, int(n_queries), int(n_list),
-        int(n_probe), bool(alpha_zeroed), float(beta), float(eps),
+        bool(alpha_zeroed), float(beta), float(eps),
     )
+    end_stamp = score_span.promise.get_end_time_stamp()
+    return (score_span, end_stamp)
 
+
+def get_top_scores(
+    cluster_scores: gpu.float_gpu_span,
+    cluster_dist: gpu.float_gpu_span,
+    n_queries: int,
+    n_list: int,
+    n_probe: int,
+    *,
+    exclude_invalid: bool = False,
+) -> tuple[gpu.i64_gpu_span, gpu.float_gpu_span, asyncio.Future]:
+    """
+    Return GPU spans of top-n_probe cluster IDs and their distances, and a timestamp.
+
+    IDs are int64 and ordered by descending score. Distances are gathered from
+    cluster_dist. Set exclude_invalid to mark probes with a score of -inf as -1.
+    Both spans stay on the GPU and can be passed to a GPU index's
+    search_preassigned as Iq and Dq once its stream waits on their promise.
+    """
+
+    return gpu.get_top_scores(
+        cluster_scores, cluster_dist, int(n_queries), int(n_list), int(n_probe),
+        bool(exclude_invalid),
+    )
 
 
 def cluster_legals(
@@ -265,7 +289,8 @@ __all__ = [
     "ids_to_bitmap",
     "log_scale",
     "mat_mul_gpu",
-    "get_top_rankings",
+    "get_top_scores",
+    "predicate_log_scores_gpu",
     "predicate_results_to_bitmap",
     "predicate_results_to_mask",
     "prepare_cluster_order",

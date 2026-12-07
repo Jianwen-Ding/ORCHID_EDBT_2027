@@ -1,25 +1,6 @@
 #include "utils_gpu.h"
 
-#include <cub/cub.cuh>
-#include <math_constants.h>
-#include <thrust/scan.h>
-#include <thrust/transform.h>
-#include <thrust/gather.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
-#include <thrust/reduce.h>
-#include <cooperative_groups.h>
-#include <cooperative_groups/memcpy_async.h>
-
-namespace cg = cooperative_groups;
-#include <thrust/system/cuda/execution_policy.h>
-#include <thrust/execution_policy.h>
-#include <thrust/tabulate.h>
-
-#include <algorithm>
-#include <limits>
-#include <stdexcept>
-#include <utility>
+#include "cluster_legals_gpu_kernel.cuh"
 
 static void finishGpuOperation(
     PromiseData& result, const std::vector<const PromiseData*>& inputs) {
@@ -281,6 +262,22 @@ struct LegalsPercentage {
     }
 };
 
+struct ClusterScore {
+    const float* legals;
+    const float* distances;
+    bool alphaZeroed;
+    float beta, eps;
+
+    __device__ float operator()(int i) const {
+        const float distance = distances[i];
+        // Plain IVF ranks vector distances without predicate routing.
+        if (alphaZeroed && beta == 0.0f) return distance;
+        const float legal = legals[i];
+        if (legal <= 0.0f) return -CUDART_INF_F;
+        return distance + (beta == 0.0f ? 0.0f : beta * logf(legal + eps));
+    }
+};
+
 struct ThreadWidthDivision {
     int32_t threadWidth{1};
 
@@ -457,98 +454,84 @@ std::shared_ptr<GpuPromiseData>  mat_mul_gpu_impl (
     return ret;
 }
 
-struct RowOffset {
-    int32_t cols;
-    __host__ __device__ int operator()(int row) const { return row * cols; }
-};
-
-struct ColIdx {
-    int32_t cols;
-    __host__ __device__ int operator()(int i) const { return i % cols; }
-};
-
-struct TopKMap {
-    int nList, k;
-    __host__ __device__ int operator()(int i) const {
-        return (i / k) * nList + (i % k);
-    }
-};
-
-struct ClusterScore {
-    const float* legals;
-    const float* distances;
-    bool alphaZeroed;
-    float beta, eps;
-
-    __device__ float operator()(int i) const {
-        const float distance = distances[i];
-        // Alpha is already applied during clustering. Even alpha=0 retains
-        // the vector distance; plain IVF does not apply predicate routing.
-        if (alphaZeroed && beta == 0.0f) return distance;
-        const float legal = legals[i];
-        if (legal <= 0.0f) return -CUDART_INF_F;
-        return distance + (beta == 0.0f ? 0.0f : beta * logf(legal + eps));
-    }
-};
-
-std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
+std::shared_ptr<GpuPromiseData> predicate_log_scores_gpu_impl (
     std::vector<const PromiseData*> blockingPromises,
     const float* d_clusteredLegals,
     const float* d_clusterDist,
     int32_t nQueries,
     int32_t nList,
-    int32_t nProbe,
     bool alphaZeroed,
     float beta,
     float eps) {
-    const int64_t resultSize = static_cast<int64_t>(nQueries) * nProbe;
     const int64_t bufferSize = static_cast<int64_t>(nQueries) * nList;
-    // CUB's segmented-sort interface and its offsets use signed int counts.
+    // ClusterScore indexes with signed int element offsets.
     if (bufferSize > std::numeric_limits<int>::max()) {
-        throw std::overflow_error("GPU ranking matrix exceeds the CUB item limit");
+        throw std::overflow_error("GPU score matrix exceeds the int item limit");
     }
-    const size_t totalSize = static_cast<size_t>(resultSize) * sizeof(int64_t);
+    auto extendedPromise = funnelStreams(blockingPromises);
+    auto ret = std::make_shared<GpuPromiseData>(
+        static_cast<size_t>(bufferSize) * sizeof(float), extendedPromise);
+    const cudaStream_t stream = extendedPromise.get();
+
+    if (bufferSize > 0) {
+        const auto first = thrust::counting_iterator<int>(0);
+        thrust::transform(thrust::cuda::par_nosync.on(stream), first, first + bufferSize,
+                          static_cast<float*>(ret->getData()),
+                          ClusterScore{d_clusteredLegals, d_clusterDist,
+                                       alphaZeroed, beta, eps});
+        checkGpuStatus(cudaGetLastError());
+    }
+
+    finishGpuOperation(*ret, blockingPromises);
+    return ret;
+}
+
+std::shared_ptr<GpuPromiseData> get_top_scores_gpu_impl (
+    std::vector<const PromiseData*> blockingPromises,
+    const float* d_clusterScores,
+    const float* d_clusterDist,
+    int32_t nQueries,
+    int32_t nList,
+    int32_t nProbe,
+    bool exclude_invalid) {
+    const int64_t resultSize = static_cast<int64_t>(nQueries) * nProbe;
+    const size_t totalSize =
+        static_cast<size_t>(resultSize) * sizeof(float) +
+        static_cast<size_t>(resultSize) * sizeof(int64_t);
     auto extendedPromise = funnelStreams(blockingPromises);
     auto ret = std::make_shared<GpuPromiseData>(totalSize, extendedPromise);
     const cudaStream_t stream = extendedPromise.get();
 
     if (resultSize > 0) {
-        // Pointer offsets below count elements, while allocation sizes count bytes.
-        // Promise-owned scratch is released on this stream, including on errors.
-        const size_t scratchBytes = static_cast<size_t>(bufferSize) *
-                                    (2 * sizeof(float) + 2 * sizeof(int32_t));
-        GpuPromiseData scratch(scratchBytes, extendedPromise);
-        float* scores = static_cast<float*>(scratch.getData());
-        float* scoreScratch = scores + bufferSize;
-        int32_t* indices = reinterpret_cast<int32_t*>(scoreScratch + bufferSize);
-        int32_t* indexScratch = indices + bufferSize;
+        int64_t* d_indicesOutput = static_cast<int64_t*>(ret->getData());
+        float* d_distancesOutput = reinterpret_cast<float*>(d_indicesOutput + resultSize);
 
-        const auto policy = thrust::cuda::par_nosync.on(stream);
-        const auto first = thrust::counting_iterator<int>(0);
-        thrust::transform(policy, first, first + bufferSize, scores,
-                          ClusterScore{d_clusteredLegals, d_clusterDist,
-                                       alphaZeroed, beta, eps});
-        thrust::tabulate(policy, indices, indices + bufferSize, ColIdx{nList});
-        auto offsets = thrust::make_transform_iterator(first, RowOffset{nList});
-        cub::DoubleBuffer<float> keys(scores, scoreScratch);
-        cub::DoubleBuffer<int32_t> vals(indices, indexScratch);
-        size_t sortBytes = 0;
-        checkGpuStatus(cub::DeviceSegmentedRadixSort::SortPairsDescending(
-            nullptr, sortBytes, keys, vals, static_cast<int>(bufferSize),
-            nQueries, offsets, offsets + 1, 0, 32, stream));
-        GpuPromiseData sortScratch(std::max(size_t{1}, sortBytes), extendedPromise);
-        checkGpuStatus(cub::DeviceSegmentedRadixSort::SortPairsDescending(
-            sortScratch.getData(), sortBytes, keys, vals, static_cast<int>(bufferSize),
-            nQueries, offsets, offsets + 1, 0, 32, stream));
-
-        // CUB may leave the sorted IDs in either side of the double buffer.
-        // Gather also widens the column IDs to the public int64 result dtype.
-        auto map = thrust::make_transform_iterator(first, TopKMap{nList, nProbe});
-        thrust::gather(policy, map, map + resultSize, vals.Current(),
-                       static_cast<int64_t*>(ret->getData()));
+        if (nList <= 4096)
+        {
+            constexpr size_t scratchBytes = sizeof(PaddedBlockTopKRadix<4096>::TempStorage);
+            detail::topScoresKernel<4096><<<nQueries, DefaultThreadCount, scratchBytes, stream>>>(
+                d_clusterScores, d_clusterDist,
+                d_indicesOutput, d_distancesOutput, 
+                nList, nProbe, exclude_invalid);
+        }
+        else if (nList <= 12288) {
+            constexpr int scratchBytes =
+                sizeof(PaddedBlockTopKRadix<MaxGpuRankingLists>::TempStorage);
+            // CUB's storage for this size exceeds CUDA's default 48 KiB per block.
+            checkGpuStatus(cudaFuncSetAttribute(
+                detail::topScoresKernel<MaxGpuRankingLists>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, scratchBytes));
+            detail::topScoresKernel<MaxGpuRankingLists><<<nQueries, DefaultThreadCount, scratchBytes, stream>>>(
+                d_clusterScores, d_clusterDist,
+                d_indicesOutput, d_distancesOutput, 
+                nList, nProbe, exclude_invalid);
+        }
+        else {
+            throw std::runtime_error("Currently unsupported nList scale");
+        }
         checkGpuStatus(cudaGetLastError());
     }
 
     finishGpuOperation(*ret, blockingPromises);
-    return ret->collectRawCpuCopy();
+    return ret;
 }

@@ -56,3 +56,30 @@ __device__ inline void DeviceInclusiveScan(
         __syncthreads();
     }
 }
+
+// Sorts one padded row and leaves the keys and IDs striped across the block.
+template <int32_t SizeBound>
+struct PaddedBlockTopKRadix {
+    static constexpr int ThreadWidth = (SizeBound + DefaultThreadCount - 1) / DefaultThreadCount;
+
+    using BlockLoad = cub::BlockLoad<float, DefaultThreadCount, ThreadWidth, cub::BLOCK_LOAD_TRANSPOSE>;
+    using BlockSort = cub::BlockRadixSort<float, DefaultThreadCount, ThreadWidth, int>;
+
+    union TempStorage {
+        typename BlockLoad::TempStorage load;
+        typename BlockSort::TempStorage sort;
+    };
+
+    static __device__ void sort(
+        const float* d_keysInput, int size, TempStorage& temp,
+        float (&keys)[ThreadWidth], int32_t (&indexKeys)[ThreadWidth]) {
+        #pragma unroll
+        for (int i = 0; i < ThreadWidth; ++i)
+            indexKeys[i] = threadIdx.x * ThreadWidth + i;
+
+        BlockLoad(temp.load).Load(d_keysInput, keys, size, -CUDART_INF_F);
+        __syncthreads();
+
+        BlockSort(temp.sort).SortDescendingBlockedToStriped(keys, indexKeys);
+    }
+};

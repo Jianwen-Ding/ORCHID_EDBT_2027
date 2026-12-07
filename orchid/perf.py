@@ -47,7 +47,8 @@ from utils_cpp import (
     gpu,
     cluster_legals,
     cluster_legals_gpu,
-    get_top_rankings,
+    predicate_log_scores_gpu,
+    get_top_scores,
     prepare_cluster_order,
     topk_small,
 )
@@ -583,12 +584,15 @@ async def main():
                         ))
                         cluster_scoring_time = perf_counter() - stage_start
                         stage_start = perf_counter()
-                        rankings_future, end_predicate_stamp = get_top_rankings(
+                        score_span, _ = predicate_log_scores_gpu(
                             out_legals_batch_span, cluster_dist_span,
-                            size, n_lists, n_probe, alpha_zeroed, beta, eps=0.0,
+                            size, n_lists, alpha_zeroed, beta, eps=0.0,
+                        )
+                        rankings_span, _, end_predicate_stamp = get_top_scores(
+                            score_span, cluster_dist_span, size, n_lists, n_probe,
                         )
                         rankings_adj = torch.from_numpy(np.asarray(
-                            await rankings_future
+                            await rankings_span.collect_to_cpu()
                         ).reshape(size, n_probe))
                     else:
                         if not alpha_zeroed or beta != 0.0:
