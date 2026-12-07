@@ -731,17 +731,30 @@ def handle_Index(the_class):
         else:
             assert I.shape == (n, k)
 
-        Iq = np.ascontiguousarray(Iq, dtype='int64')
-        assert Iq.shape == (n, self.nprobe)
+        # Iq and Dq may also be GPU buffers (anything with a data_ptr, like
+        # IDBitmaskArray takes). They're used in place, so they must be int64 and
+        # float32, live on this index's GPU, and be ordered before its default stream.
+        if hasattr(Iq, 'data_ptr'):
+            assert Iq.size == n * self.nprobe
+            Iq_ptr = faiss.cast_integer_to_idx_t_ptr(int(Iq.data_ptr))
+        else:
+            Iq = np.ascontiguousarray(Iq, dtype='int64')
+            assert Iq.shape == (n, self.nprobe)
+            Iq_ptr = swig_ptr(Iq)
 
-        if Dq is not None:
-            Dq = np.ascontiguousarray(Dq, dtype='float32')
-            assert Dq.shape == Iq.shape
+        if Dq is not None and hasattr(Dq, 'data_ptr'):
+            assert Dq.size == n * self.nprobe
+            Dq_ptr = faiss.cast_integer_to_float_ptr(int(Dq.data_ptr))
+        else:
+            if Dq is not None:
+                Dq = np.ascontiguousarray(Dq, dtype='float32')
+                assert Dq.shape == (n, self.nprobe)
+            Dq_ptr = swig_ptr(Dq)
 
         self.search_preassigned_c(
             n, swig_ptr(x),
             k,
-            swig_ptr(Iq), swig_ptr(Dq),
+            Iq_ptr, Dq_ptr,
             swig_ptr(D), swig_ptr(I),
             False,
             params
