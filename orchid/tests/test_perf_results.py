@@ -66,9 +66,11 @@ class PerfResultsTest(unittest.TestCase):
                 rows = {line.split("  ")[0]: line for line in summary.splitlines()}
                 self.assertIn("GPU+H2D" if gpu else "CPU", rows["Mask materialization"])
                 if gpu_ranking:
-                    self.assertIn("CPU+GPU", rows["Cluster score preparation"])
-                    self.assertIn("GPU+D2H", rows["Cluster scoring / ranking"])
-                    self.assertIn("copying cluster IDs back to CPU", summary)
+                    self.assertIn("GPU+H2D", rows["Cluster score preparation"])
+                    self.assertEqual(rows["Cluster scoring / ranking"].split()[4], "GPU")
+                    self.assertIn("stay on GPU and are passed to FAISS directly", summary)
+                    self.assertNotIn("GPU+D2H", summary)
+                    self.assertNotIn("copying cluster IDs back to CPU", summary)
                 else:
                     self.assertIn("CPU", rows["Cluster scoring"])
                     self.assertIn("CPU", rows["Cluster ranking"])

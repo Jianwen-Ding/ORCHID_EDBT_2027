@@ -161,7 +161,7 @@ def format_sweep_summary(
         lines.append("H2D = CPU to GPU; D2H = GPU to CPU.")
         lines.append("Mask materialization includes upload and GPU bitmap generation; the mask stays on GPU.")
         if gpu_cluster_ranking:
-            lines.append("Cluster preparation includes query / centroid upload, GPU distances, and GPU selectivity.")
+            lines.append("Cluster preparation includes query upload, GPU distances, and GPU selectivity (centroids are uploaded once during setup).")
             lines.append("Cluster IDs and distances stay on GPU and are passed to FAISS directly.")
         lines.append("Search preparation runs on CPU and is counted in Other overhead.")
     return "\n".join(lines)

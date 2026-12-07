@@ -128,36 +128,71 @@ def cluster_legals_gpu(
     return (percentage_span, end_stamp)
 
 
+def upload_matrix_gpu(mat: torch.Tensor) -> gpu.float_gpu_span:
+    """Upload a 2D float32 CPU tensor to the GPU once, for reuse across mat_mul_gpu calls."""
+    import torch
+
+    if mat.device.type != "cpu":
+        raise ValueError("upload_matrix_gpu tensor must be on CPU")
+    if mat.dtype != torch.float32:
+        raise TypeError("upload_matrix_gpu tensor must be float32")
+    if mat.ndim != 2:
+        raise ValueError("upload_matrix_gpu tensor must be two-dimensional")
+    gpu.upload(span := gpu.prep(mat.detach().contiguous().numpy()))
+    return span
+
+
 def mat_mul_gpu (
     mat_lhs: torch.Tensor,
-    mat_rhs: torch.Tensor
+    mat_rhs: torch.Tensor | gpu.float_gpu_span,
+    rhs_shape: tuple[int, int] | None = None,
 ) -> tuple[gpu.float_gpu_span, asyncio.Future, asyncio.Future]:
     """
-    Does a matmul on two cpu tensors on the gpu.
+    Does a matmul of a cpu tensor with a cpu tensor or an already uploaded gpu span.
+
+    Pass a span from upload_matrix_gpu as mat_rhs (with rhs_shape) to avoid
+    re-uploading a matrix that is reused across calls.
 
     Returns resulting gpu tensor and the start and end time stamps of process.
     """
 
     import torch
 
+    rhs_uploaded = isinstance(mat_rhs, gpu.GpuBuffer)
+    if rhs_uploaded:
+        if rhs_shape is None:
+            raise ValueError("rhs_shape is required when mat_rhs is a gpu span")
+        rhs_rows, rhs_cols = (int(v) for v in rhs_shape)
+    else:
+        if mat_rhs.device.type != "cpu":
+            raise ValueError("mat_mul_gpu tensors must be on CPU")
+        if mat_rhs.dtype != torch.float32:
+            raise TypeError("mat_mul_gpu tensors must be float32")
+        if mat_rhs.ndim != 2:
+            raise ValueError("mat_mul_gpu tensors don't match dimensionally")
+        rhs_rows, rhs_cols = mat_rhs.shape
+
     # Ensures tensor correctness
-    if mat_lhs.device.type != "cpu" or mat_rhs.device.type != "cpu":
-        raise ValueError(f"mat_mul_gpu tensors must be on CPU")
-    if mat_lhs.dtype != torch.float32 or mat_rhs.dtype != torch.float32:
-        raise TypeError(f"mat_mul_gpu tensors must be float32")
-    if mat_lhs.ndim != 2 or mat_rhs.ndim != 2 or mat_lhs.size(1) != mat_rhs.size(0):
-        raise ValueError(f"mat_mul_gpu tensors don't match dimensionally")
+    if mat_lhs.device.type != "cpu":
+        raise ValueError("mat_mul_gpu tensors must be on CPU")
+    if mat_lhs.dtype != torch.float32:
+        raise TypeError("mat_mul_gpu tensors must be float32")
+    if mat_lhs.ndim != 2 or mat_lhs.size(1) != rhs_rows:
+        raise ValueError("mat_mul_gpu tensors don't match dimensionally")
 
     # Uploads matrices to the gpu
     numpy_mat_lhs = mat_lhs.detach().contiguous().numpy()
-    numpy_mat_rhs = mat_rhs.detach().contiguous().numpy()
-    start_promise = gpu.upload(
-        gpu_mat_lhs := gpu.prep(numpy_mat_lhs),
-        gpu_mat_rhs := gpu.prep(numpy_mat_rhs))
+    if rhs_uploaded:
+        start_promise = gpu.upload(gpu_mat_lhs := gpu.prep(numpy_mat_lhs))
+        gpu_mat_rhs = mat_rhs
+    else:
+        numpy_mat_rhs = mat_rhs.detach().contiguous().numpy()
+        start_promise = gpu.upload(
+            gpu_mat_lhs := gpu.prep(numpy_mat_lhs),
+            gpu_mat_rhs := gpu.prep(numpy_mat_rhs))
 
     # Get matrix dimensions and send actually do mat mul
     lhs_rows = mat_lhs.size(0)
-    rhs_cols = mat_rhs.size(1)
     inner_dim = mat_lhs.size(1)
     result_span = gpu.mat_mul(
         gpu_mat_lhs, gpu_mat_rhs, lhs_rows, rhs_cols, inner_dim)
@@ -298,6 +333,7 @@ __all__ = [
     "ids_to_bitmap",
     "log_scale",
     "mat_mul_gpu",
+    "upload_matrix_gpu",
     "get_top_scores",
     "record_time_stamp",
     "predicate_log_scores_gpu",

@@ -11,6 +11,7 @@ from utils_cpp import (
     gpu,
     mat_mul_gpu,
     predicate_log_scores_gpu,
+    upload_matrix_gpu,
 )
 
 
@@ -136,6 +137,18 @@ class GpuRankingsTest(unittest.IsolatedAsyncioTestCase):
         actual = np.asarray(await span.collect_to_cpu()).reshape(2, 4)
         np.testing.assert_array_equal(actual, (left @ right).numpy())
         self.assertGreaterEqual(await end, await start)
+
+        # A right-hand matrix uploaded once can be reused across calls.
+        right_span = upload_matrix_gpu(right)
+        for _ in range(2):
+            span, start, end = mat_mul_gpu(left, right_span, tuple(right.shape))
+            actual = np.asarray(await span.collect_to_cpu()).reshape(2, 4)
+            np.testing.assert_array_equal(actual, (left @ right).numpy())
+            self.assertGreaterEqual(await end, await start)
+        with self.assertRaisesRegex(ValueError, "rhs_shape"):
+            mat_mul_gpu(left, right_span)
+        with self.assertRaisesRegex(ValueError, "dimensionally"):
+            mat_mul_gpu(left, right_span, (4, 3))
 
     async def test_cluster_legality_multiple_bitmap_rows(self):
         self.upload(np.zeros(1, dtype=np.float32))
