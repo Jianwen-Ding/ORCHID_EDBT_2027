@@ -21,6 +21,18 @@ namespace cg = cooperative_groups;
 #include <stdexcept>
 #include <utility>
 
+static void finishGpuOperation(
+    PromiseData& result, const std::vector<const PromiseData*>& inputs) {
+    result.finalizePromise();
+    // A caller can drop its inputs as soon as this function returns.
+    // Order frees on the input streams after the last consumer read.
+    for (const auto* input : inputs) {
+        if (!(input->getStream() == result.getStream())) {
+            result.makeStreamWait(input->getStream());
+        }
+    }
+}
+
 // Assigns each thread a chunk of one posting list.
 __global__ void postingListKernel (
     const uint32_t* d_postingLists,
@@ -234,15 +246,13 @@ std::shared_ptr<GpuPromiseData> predicate_results_to_bitmap_gpu_impl(
         int64_t* d_postingOffsets = d_postingMetadata + postingCount;
         const int32_t threadWidth = 128;
         const auto policy = thrust::cuda::par_nosync.on(stream);
-        thrust::transform(
-            policy, d_postingSizes, d_postingSizes + postingCount,
-            d_threadCounts, ThreadWidthDivision{threadWidth});
-        thrust::inclusive_scan(policy, d_threadCounts, d_threadCounts + postingCount, d_threadCounts);
-        // Preserve input sizes and accumulate offsets without 32-bit overflow.
-        thrust::transform(
-            policy, d_postingSizes, d_postingSizes + postingCount,
-            d_postingOffsets, ThreadWidthDivision{1});
-        thrust::inclusive_scan(policy, d_postingOffsets, d_postingOffsets + postingCount, d_postingOffsets);
+        thrust::transform_inclusive_scan(policy,
+            d_postingSizes, d_postingSizes + postingCount,
+            d_threadCounts, ThreadWidthDivision{threadWidth}, thrust::plus<>{});
+
+        thrust::transform_inclusive_scan(policy,
+            d_postingSizes, d_postingSizes + postingCount,
+            d_postingOffsets, ThreadWidthDivision{1}, thrust::plus<>{});
 
         // Sum ceil(size / threadWidth) <= postingCount + floor(entries / threadWidth).
         // The uploaded span provides this bound without copying a scan result to the CPU.
@@ -266,7 +276,7 @@ std::shared_ptr<GpuPromiseData> predicate_results_to_bitmap_gpu_impl(
             d_denseMasks + static_cast<int64_t>(i) * bytesPerQuery,
             bytesPerQuery, cudaMemcpyDeviceToDevice, stream));
     }
-    ret->finalizePromise();
+    finishGpuOperation(*ret, blockingPromises);
     return ret;
 }
 
@@ -308,7 +318,7 @@ std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
         static_cast<float*>(ret->getData()), d_maskPackedBuffer, nQueries, bytesPerEntry,
         d_clusterOffsets, d_clusterCounts, nList, blocksPerQuery);
     checkGpuStatus(cudaGetLastError());
-    ret->finalizePromise();
+    finishGpuOperation(*ret, blockingPromises);
     return ret;
 }
 
@@ -404,6 +414,6 @@ std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
         checkGpuStatus(cudaGetLastError());
     }
 
-    ret->finalizePromise();
+    finishGpuOperation(*ret, blockingPromises);
     return ret->collectRawCpuCopy();
 }

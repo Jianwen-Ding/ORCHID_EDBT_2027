@@ -47,10 +47,6 @@ StreamCapsule funnelStreams(const std::vector<const PromiseData*>& promises) {
 }
 PromiseData::PromiseData(size_t size, StreamCapsule stream)
     : m_size(size), m_stream(std::move(stream)) {
-    if (m_size == 0) {
-        throw std::runtime_error("Promise can't hold no information whatsoever");
-    }
-
     cudaEvent_t event = nullptr;
     checkGpuStatus(cudaEventCreate(&event));
     m_startEvent.reset(event, [](cudaEvent_t e) { cudaEventDestroy(e); });
@@ -68,7 +64,7 @@ PromiseData::~PromiseData() = default;
 ReadbackPromiseData::ReadbackPromiseData(size_t size, StreamCapsule stream)
     : PromiseData(size, std::move(stream)) {
     if (m_size != 0) {
-        checkGpuStatus(cudaMallocHost(&m_data, roundToAlignment(m_size)));
+        checkGpuStatus(cudaMallocHost(&m_data, roundUpToAlignment(m_size)));
     }
 }
 
@@ -88,11 +84,15 @@ void ReadbackPromiseData::uploadGpuDataAsync(const void* d_data, size_t size, si
 
 GpuPromiseData::GpuPromiseData(size_t size, StreamCapsule stream)
     : PromiseData(size, std::move(stream)) {
-    checkGpuStatus(cudaMallocAsync(&m_data, roundToAlignment(m_size), m_stream.get()));
+    if (m_size != 0) {
+        checkGpuStatus(cudaMallocAsync(&m_data, roundUpToAlignment(m_size), m_stream.get()));
+    }
 
 }
 GpuPromiseData::~GpuPromiseData() {
-    cudaFreeAsync(m_data, m_stream.get());
+    if (m_data) {
+        cudaFreeAsync(m_data, m_stream.get());
+    }
 }
 void PromiseData::finalizePromise() {
     if (m_endEvent) {
@@ -100,9 +100,9 @@ void PromiseData::finalizePromise() {
     }
 
     cudaEvent_t event = nullptr;
-    cudaEventCreate(&event);
+    checkGpuStatus(cudaEventCreate(&event));
     m_endEvent.reset(event, [](cudaEvent_t e) { cudaEventDestroy(e); });
-    cudaEventRecord(event, m_stream.get());
+    checkGpuStatus(cudaEventRecord(event, m_stream.get()));
 }
 const void* PromiseData::getData() const {
     return m_data;

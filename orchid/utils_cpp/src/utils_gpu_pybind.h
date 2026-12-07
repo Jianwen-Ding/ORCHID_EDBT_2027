@@ -22,8 +22,8 @@
 #include "utils_gpu.h"
 #endif
 
-// This represents the interface in which cuda interacts with python programs.
-// Any actual cuda semantics should stay out of this file.
+// This represents the interface in which the program interacts with Cuda
+// When Cuda isn't available it throws on all operations.
 
 namespace py = pybind11;
 using PyFuture = py::object;
@@ -31,7 +31,7 @@ using PyFuture = py::object;
 class GpuPromise;
 namespace detail { template <typename... T> class SpanTemplateUtil; }
 
-// A non owning buffer of Gpu data to be be completed on the Gpu
+// A non owning buffer of Gpu data to be be finalized on the Gpu
 class GpuBuffer {
 public:
     void* m_data{ nullptr };
@@ -60,6 +60,7 @@ public:
     
     // Gets underlying buffer, assuming it has already been uploaded.
     const GpuBuffer& getBuffer() const;
+    const T* getData() const;
 };
 
 
@@ -331,18 +332,29 @@ namespace detail {
     // Takes a non owning pointer and creates python object
     typedef std::function<py::object(const void*, size_t)> BufferProcessor;
     // Creates python future from in transit cpu data
-    inline PyFuture makeReadbackFuture(std::shared_ptr<const ReadbackPromiseData> data, BufferProcessor processor) {
+    inline PyFuture makeReadbackFuture(std::shared_ptr<const ReadbackPromiseData> data, BufferProcessor processor, size_t offset = 0, size_t size = 0) {
+        if (offset > data->getSize() || size > data->getSize() - offset) {
+            throw std::out_of_range("Readback slice exceeds buffer size");
+        }
         py::object loop = py::module_::import("asyncio").attr("get_running_loop")();
         PyFuture fut  = loop.attr("create_future")();
 
         auto* state = new std::pair<py::object, PyFuture>(loop, fut);
 
-        std::thread([data, processor, state] {
+        std::thread([data, processor, state, size, offset] {
+            // Sets up correct offset and size
+            size_t recoverSize = size == 0 ? data->getSize() - offset : size;
+            const auto* result = static_cast<const uint8_t*>(data->getData());
+            if (offset != 0) {
+                result += offset;
+            }
+
+            // Ensures that data is fully processed
             data->sync();
             {
                 py::gil_scoped_acquire gil;
                 auto& [loop, fut] = *state;
-                loop.attr("call_soon_threadsafe")(fut.attr("set_result"), processor(data->getData(), data->getSize()));
+                loop.attr("call_soon_threadsafe")(fut.attr("set_result"), processor(result, recoverSize));
                 delete state;
             }
         }).detach();
@@ -442,6 +454,11 @@ inline const GpuBuffer& GpuSpan<T>::getBuffer() const {
     }
     return *this;
 }
+template <typename T>
+inline const T* GpuSpan<T>::getData() const {
+    return static_cast<const T*>(m_data);
+}
+
 inline GpuSpan<uint8_t> GpuPromise::collectBufferAsync() {
     return GpuSpan<uint8_t>(m_data->getData(), m_data->getSize(), shared_from_this());
 }
@@ -479,7 +496,7 @@ inline std::shared_ptr<GpuPromise> uploadToGpu_out_py(py::args args) {
         if (itemSize > maxSize - (GpuAlignment - 1)) {
             throw std::overflow_error("GPU span size overflow");
         }
-        size_t alignedSize = roundToAlignment(itemSize);
+        size_t alignedSize = roundUpToAlignment(itemSize);
         if (alignedSize > maxSize - cumulative_size) {
             throw std::overflow_error("GPU allocation size overflow");
         }
@@ -501,7 +518,7 @@ inline std::shared_ptr<GpuPromise> uploadToGpu_out_py(py::args args) {
         // Begins partitioning data along block of data
         for (size_t i = 0; i < argLength; ++i) {
             GpuPromiseData& data = *promise->m_data;
-            size_t alignedSize = roundToAlignment(dataSizes[i]);
+            size_t alignedSize = roundUpToAlignment(dataSizes[i]);
             if (uploadOffset > data.getSize() || alignedSize > data.getSize() - uploadOffset) {
                 throw std::runtime_error("GPU data arena is full");
             }
@@ -518,7 +535,7 @@ inline std::shared_ptr<GpuPromise> uploadToGpu_out_py(py::args args) {
             uploadOffset += alignedSize;
 
             if (rawDataIter != nullptr) {
-                rawDataIter = static_cast<uint8_t*>(rawDataIter) + roundToAlignment(dataSizes[i]);
+                rawDataIter = static_cast<uint8_t*>(rawDataIter) + roundUpToAlignment(dataSizes[i]);
             }
         }
     } catch (...) {

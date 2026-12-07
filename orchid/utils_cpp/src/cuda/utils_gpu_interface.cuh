@@ -21,16 +21,24 @@ inline void checkGpuStatus(cudaError_t status) {
     }
 }
 
-inline int GpuAlignment = 16;
+inline constexpr int32_t GpuAlignment = 16;
 
-inline size_t round(size_t number, int roundedNumber) {
+inline size_t roundUp(size_t number, int32_t roundedNumber) {
     number = (number + roundedNumber - 1);
     number /= roundedNumber;
     number *= roundedNumber;
     return number;
 }
-inline size_t roundToAlignment(size_t number) {
-    return round(number, GpuAlignment);
+inline size_t roundUpToAlignment(size_t number) {
+    return roundUp(number, GpuAlignment);
+}
+__device__ __host__ inline size_t roundDown(size_t number, int32_t roundedNumber) {
+    number /= roundedNumber;
+    number *= roundedNumber;
+    return number;
+}
+__device__ __host__ inline size_t roundDownToAlignment(size_t number) {
+    return roundDown(number, GpuAlignment);
 }
 
 // Shared handle to a cuda stream. copies refer to the same stream.
