@@ -716,6 +716,10 @@ inline py::tuple get_top_scores_out_py (
         detail::makeTimeStampFuture(result->m_data->getEndTimeStamp()));
 }
 
+inline PyFuture recordTimeStamp_out_py(int64_t stream) {
+    return detail::makeTimeStampFuture(recordTimeStamp(stream));
+}
+
 #else
 
 // If Gpu logic is not support it should throw on any GPU specific logic 
@@ -810,6 +814,10 @@ inline py::tuple get_top_scores_out_py (
     throw std::runtime_error("GPU backend not compiled");
 }
 
+inline PyFuture recordTimeStamp_out_py(int64_t stream) {
+    throw std::runtime_error("GPU backend not compiled");
+}
+
 #endif
 
 inline void addGpuModule(py::module_ &m) {
@@ -840,6 +848,7 @@ inline void addGpuModule(py::module_ &m) {
           py::arg("clustered_legals"), py::arg("cluster_dist"),
           py::arg("n_queries"), py::arg("n_list"),
           py::arg("alpha_zeroed"), py::arg("beta"), py::arg("eps") = 1e-9f);
+    m.def("record_time_stamp", &recordTimeStamp_out_py, py::arg("stream"));
     m.def("get_top_scores", &get_top_scores_out_py,
           py::arg("cluster_scores"), py::arg("cluster_dist"),
           py::arg("n_queries"), py::arg("n_list"), py::arg("n_probe"),

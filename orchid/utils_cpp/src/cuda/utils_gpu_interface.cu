@@ -201,6 +201,21 @@ void TimeStampData::sync() const {
     checkGpuStatus(cudaEventSynchronize(m_event.get()));
 }
 
+TimeStampData recordTimeStamp(int64_t stream) {
+    cudaEvent_t event = nullptr;
+    checkGpuStatus(cudaEventCreate(&event));
+    std::shared_ptr<std::remove_pointer_t<cudaEvent_t>> ownedEvent(
+        event, [](cudaEvent_t e) { cudaEventDestroy(e); });
+    checkGpuStatus(cudaEventRecord(event, reinterpret_cast<cudaStream_t>(stream)));
+
+    // Time stamps are measured from the earliest event, so this may have to be it
+    if (g_earliestEvent.get() == nullptr) {
+        g_earliestEvent = ownedEvent;
+        checkGpuStatus(cudaEventSynchronize(g_earliestEvent.get()));
+    }
+    return TimeStampData(std::move(ownedEvent));
+}
+
 float TimeStampData::getTimeStamp() const {
     checkGpuStatus(cudaEventSynchronize(m_event.get()));
     float ms;

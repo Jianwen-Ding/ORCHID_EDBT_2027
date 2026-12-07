@@ -154,3 +154,7 @@ public:
     // The time in milliseconds a Cuda event happened from some unspecified base
     float getTimeStamp() const;
 };
+
+// Records a time stamp at the current end of an external stream (e.g. FAISS's).
+// To avoid having raw pointer type in python, integer is use as handle on Cuda stream.
+TimeStampData recordTimeStamp(int64_t stream);

@@ -190,6 +190,15 @@ def predicate_log_scores_gpu(
     return (score_span, end_stamp)
 
 
+def record_time_stamp(stream: int) -> asyncio.Future:
+    """Return a future for the GPU time stamp at the current end of an external Cuda stream.
+
+    stream is an integer handle, e.g. from faiss.cast_cudastream_t_to_integer.
+    The stamp is taken once all work already queued on that stream has finished.
+    """
+    return gpu.record_time_stamp(int(stream))
+
+
 def get_top_scores(
     cluster_scores: gpu.float_gpu_span,
     cluster_dist: gpu.float_gpu_span,
@@ -290,6 +299,7 @@ __all__ = [
     "log_scale",
     "mat_mul_gpu",
     "get_top_scores",
+    "record_time_stamp",
     "predicate_log_scores_gpu",
     "predicate_results_to_bitmap",
     "predicate_results_to_mask",
