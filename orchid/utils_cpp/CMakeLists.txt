@@ -47,16 +47,8 @@ if(NOT UTILS_CPP_ENABLE_GPU STREQUAL "OFF")
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
         enable_language(CUDA)
-        target_sources(_cluster_legals PRIVATE
-                       src/cluster_legals_gpu_kernel.cu
-                       src/utils_gpu_interface.cu)
-        target_compile_definitions(_cluster_legals PRIVATE ENABLE_GPU=1)
-        target_include_directories(_cluster_legals PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        if("${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-            set(CMAKE_CUDA_ARCHITECTURES native)
-        endif()
-        set_target_properties(_cluster_legals PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-                              CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+        find_package(CUDAToolkit REQUIRED)
+        add_subdirectory(src/cuda)
     elseif(UTILS_CPP_ENABLE_GPU STREQUAL "ON")
         message(FATAL_ERROR "UTILS_CPP_ENABLE_GPU=ON requires a CUDA compiler (nvcc)")
     endif()

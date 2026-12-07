@@ -1,2 +1,2 @@
 include CMakeLists.txt
-recursive-include src *.h *.cpp *.cu
+recursive-include src *.h *.cpp *.cu *.cuh CMakeLists.txt

@@ -129,37 +129,3 @@ public:
     // The time in milliseconds a Cuda event happened from some unspecified base
     float getTimeStamp() const;
 };
-
-std::shared_ptr<GpuPromiseData> predicate_results_to_bitmap_gpu_impl (
-    std::vector<const PromiseData*> blockingPromises,
-    const uint32_t* d_postingLists,
-    const int32_t* d_postingSizes,
-    const int32_t* d_postingQueries,
-    const uint8_t* d_denseMasks,
-    const int64_t* h_denseMaskQueries,
-    int32_t nQueries,
-    int32_t nDocs,
-    int32_t postingCount,
-    int32_t denseMaskCount,
-    int64_t postingEntries);
-
-
-std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
-    std::vector<const PromiseData*> blockingPromises,
-    const uint8_t* d_maskPackedBuffer,
-    int32_t nQueries,
-    int32_t nDocs,
-    const int32_t* d_clusterOffsets,
-    const int32_t* d_clusterCounts,
-    int32_t nList);
-
-std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
-    std::vector<const PromiseData*> blockingPromises,
-    const float* d_clusteredLegals,
-    const float* d_clusterDist,
-    int32_t nQueries,
-    int32_t nList,
-    int32_t nProbe,
-    bool alphaZeroed,
-    float beta,
-    float eps);
