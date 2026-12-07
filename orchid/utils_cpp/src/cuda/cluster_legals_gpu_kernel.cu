@@ -80,128 +80,206 @@ __global__ void postingListKernel (
     }
 }
 
-__device__ static inline uint32_t popcount_bytes(const uint8_t* data, int32_t len) {
-  uint64_t total = 0;
-  int32_t i = 0;
-  for (; i + 8 <= len; i += 8) {
-    uint64_t v;
-    cuda::std::memcpy(&v, data + i, sizeof(uint64_t));
-    total += static_cast<uint64_t>(__popcll(v));
-  }
-  for (; i < len; ++i) {
-    total += static_cast<uint64_t>(__popcll(data[i]));
-  }
-  return static_cast<uint32_t>(total);
-}
-
-// Does nothing for now
-__global__ void setupIterationMasks (
-        int32_t* out,
-        int32_t nQueries,
+// Reads the 64 bits that start at a long offset from the start of a query's row.
+// Rows aren't 8 byte aligned, so this stitches together the two longs it straddles.
+__device__ inline uint64_t loadRowLong(
+        const uint64_t* d_alignedMaskPackedBuffer,
+        int32_t queryByteOffset,
         int32_t bytesPerEntry,
-        const int32_t* d_clusterOffsets,
-        const int32_t* d_clusterCounts,
-        int32_t nList,
-        int32_t blockCount
-    ) {
-    
+        int64_t rowLongIdx) {
+    const int64_t byteIdx = queryByteOffset + (rowLongIdx << 3);
+    const int32_t shift = (byteIdx & 7) << 3;
+    const uint64_t low = d_alignedMaskPackedBuffer[byteIdx >> 3];
+    // The upper long is skipped when it holds none of this row's bytes
+    if (shift == 0 || ((byteIdx >> 3) + 1) << 3 >= queryByteOffset + bytesPerEntry) {
+        return low >> shift;
+    }
+    return (low >> shift) | (d_alignedMaskPackedBuffer[(byteIdx >> 3) + 1] << (64 - shift));
 }
 
-// Block holds a sections
-__global__ void clusterLegalsKernel (
-    float* out,
-    // const int32_t* d_blockSizes,
-    // const int32_t* d_iterationData,
-    const uint8_t* d_maskPackedBuffer,
-    int32_t nQueries,
-    int32_t bytesPerEntry,
-    const int32_t* d_clusterOffsets,
-    const int32_t* d_clusterCounts,
-    int32_t nList,
-    int32_t blocksPerQuery) {
-    // TODO: In progress
-    // Sets up shared memory
-    // auto block = cg::this_thread_block();
-    // extern __shared__ uint8_t d_sharedMem[];
+// Each thread handles a different cluster
+// Preemptively counts the very edges of clusters into output
+__global__ void getEdgeCounts (
+        int* d_output,
+        int* d_threadCounts,
+        uint32_t* d_finishedBlocks,
+        int32_t bytesPerEntry,
+        const uint8_t* d_maskPackedBuffer,
+        const uint64_t* d_alignedMaskPackedBuffer,
+        int32_t maskAlignmentByteOffset,
+        const int32_t* d_clusterOffsets,
+        int32_t nQueries,
+        int32_t nList) {
+    constexpr uint32_t flippedMask = 0xffffffff;
 
-    // // Begins loading iteration data into shared memory
-    // cg::memcpy_async(block,
-    //                  reinterpret_cast<int32_t*>(d_sharedMem + (sharedBlockSize * 2)),
-    //                  d_iterationData, 
-    //                  nList * sizeof(int32_t) * 3);
+    // Fetches index of thread and exits out if too big
+    // Threads past the end still read valid offsets and help the scan, so they exit after it
+    const int32_t clusterIdx = blockDim.x * blockIdx.x + threadIdx.x;
 
-    // // Splits up shared memory into different sections
-    // uint8_t* d_sharedBlock = d_sharedMem;
-    // uint8_t* d_sharedBlock2 = d_sharedBlock + sharedBlockSize;
-    // const int32_t* d_startMasks = reinterpret_cast<int32_t*>(d_sharedBlock2 + sharedBlockSize);
-    // const int32_t* d_endMasks = d_startMasks + nList;
-    // const int32_t* d_iterationSizes = d_endMasks + nList;
+    // Sets up edges of program
+    // The last cluster of a query can't borrow its end from the next lane
+    const int32_t listIdx = clusterIdx % nList;
+    const int32_t startBitIdx = d_clusterOffsets[listIdx];
+    int32_t endBitIdx = __shfl_down_sync(flippedMask, startBitIdx, 1);;
+    if (threadIdx.x % 32 == 31 || listIdx == nList - 1) {
+        endBitIdx = d_clusterOffsets[listIdx + 1];
+    }
+
+    // Ensures that mask buffer is converted to 64_byte offset
+    const int32_t queryIdx = clusterIdx / nList;
+    const int32_t queryByteOffset = 
+        queryIdx * bytesPerEntry + maskAlignmentByteOffset;
+
+    // Finds long aligned ranges of start and end
+    // Longs are counted from the start of the query's row, so every query shares them
+    const uint32_t sLongIdx = startBitIdx >> 6;
+    const uint32_t eLongIdx = endBitIdx >> 6;
+
+    // Uses cluster long size to determine cluster sizing
+    // Long counts are the same for every query, so only the first query's get scanned
+    DeviceInclusiveScan(sLongIdx == eLongIdx ? 0 : eLongIdx - sLongIdx - 1,
+                        d_threadCounts, nList, d_finishedBlocks);
     
-    // Positions block 
-    // const int32_t blockQuery = cub::UpperBound(d_blockSizes, nQueries, blockIdx.x);
-    // const int32_t blockStart = (blockQuery * );
-    // const int32_t blockEnd = cuda::std::min(blockStart + blockQueries, nList);
+    if (clusterIdx >= nQueries * nList) {
+        return;
+    }
+    
+    // Stores the start buffer as its used in both branches
+    // Empty clusters can sit at the very end of the buffer, so they skip the read
+    const uint64_t startResult = startBitIdx < endBitIdx ?
+        loadRowLong(d_alignedMaskPackedBuffer, queryByteOffset, bytesPerEntry, sLongIdx) : 0;
 
-    // Begins loading relevant data into shared memory
-;
-    // const 
-        
-    const int32_t blockQuery = blockIdx.x / blocksPerQuery;
-    const int32_t blockInQuery = blockIdx.x - (blockQuery * blocksPerQuery);
+    // Matches equivalent offsets to reduce reads 
+    // A bit broken and of questionable use, plug in later to experiment with
+    // uint32_t startMask = __match_any_sync(flippedMask, sLongIdx);
+    // const uint32_t sFirstIdx = __ffs(startMask) - 1;
+    // if (sFirstIdx == threadIdx.x % 32) {
+    //     startResult = d_alignedQueryMaskBuffer[sLongIdx];
+    // }
+    // startResult = __shfl_sync(flippedMask, startResult, sFirstIdx);
+    // uint64_t endResult = __shfl_down_sync(flippedMask, startResult, 1);
+    // if (sLongIdx != eLongIdx && threadIdx.x % 32 == 31) {
+    //     endResult = d_alignedQueryMaskBuffer[eLongIdx];
+    // }
+    
+    // Gets the edges of cluster space and adds preemptively to final output
+    const int32_t sBitOffset = startBitIdx & 63;
+    const int32_t eBitOffset = endBitIdx & 63;
 
-    const int32_t queryThreadSize = (blocksPerQuery * blockDim.x);
-    const int32_t threadWidth = 
-        (nList + queryThreadSize - 1) / queryThreadSize;
-    const int32_t threadStart = (
-        (blockInQuery * blockDim.x) + threadIdx.x) 
-        * threadWidth;
-    const int32_t threadEnd = cuda::std::min(threadStart + threadWidth, nList);
+    if (sLongIdx == eLongIdx) {
+        uint64_t mask =
+            static_cast<uint64_t>(((1ull << (eBitOffset - sBitOffset)) - 1ull) << sBitOffset);
+        d_output[clusterIdx] = static_cast<uint32_t>(__popcll(startResult & mask));
+    }
+    else {
+        // Start and end occupy distinct aligned 64 bits and need to be calculated differently
+        constexpr uint64_t flippedLongMask = (0ull - 1ull);
 
-    const uint8_t* row =
-        d_maskPackedBuffer + static_cast<int64_t>(blockQuery) * bytesPerEntry;
-    float* out_row = out + static_cast<int64_t>(blockQuery) * nList;
-    for (int32_t c = threadStart; c < threadEnd ; ++c) {
-        int32_t start = d_clusterOffsets[c];
-        int32_t end = d_clusterOffsets[c + 1];
-        if (start >= end) {
-            out_row[c] = 0.0f;
-            continue;
-        }
+        const uint64_t sFullMask = -(uint64_t)(sBitOffset < 64); // Protects against wrap around
+        const uint64_t sMask = (flippedLongMask << sBitOffset) & sFullMask;
 
-        int32_t s_byte = start >> 3;
-        int32_t e_byte = end >> 3;
-        int32_t s_bit = start & 7;
-        int32_t e_bit = end & 7;
+        const int32_t startLegals = __popcll(sMask & startResult);
 
-        uint32_t sum = 0;
-        if (s_byte == e_byte) {
-            uint8_t mask =
-                static_cast<uint8_t>(((1u << (e_bit - s_bit)) - 1u) << s_bit);
-            sum += static_cast<uint32_t>(__popc(row[s_byte] & mask));
-        } else {
-            if (s_bit != 0) {
-                uint8_t mask = static_cast<uint8_t>(0xFFu << s_bit);
-                sum += static_cast<uint32_t>(__popc(row[s_byte] & mask));
-                s_byte += 1;
-            }
+        const uint64_t eFullMask = -(uint64_t)(eBitOffset < 64);
+        const uint64_t eMask = ((1ull << eBitOffset) - 1ull) & eFullMask;
 
-            if (s_byte < e_byte) {
-                sum += popcount_bytes(row + s_byte, e_byte - s_byte);
-            }
-
-            if (e_bit != 0) {
-                uint8_t mask = static_cast<uint8_t>((1u << e_bit) - 1u);
-                sum += static_cast<uint32_t>(__popc(row[e_byte] & mask));
-            }
-        }
-
-        int32_t cnt = d_clusterCounts[c];
-        out_row[c] = cnt > 0 ? static_cast<float>(sum) / static_cast<float>(cnt)
-                            : 0.0f;
+        // An end on a 64 bit boundary has no bits in the end long, so it isn't read
+        d_output[clusterIdx] = startLegals +
+            (eBitOffset == 0 ? 0 : __popcll(eMask &
+                loadRowLong(d_alignedMaskPackedBuffer, queryByteOffset, bytesPerEntry, eLongIdx)));
     }
 }
 
-// __global__ void 
+// Each thread deals with a single 64 bit space a cluster
+__global__ void clusterLegalsKernel (
+    int* d_out,
+    const int32_t* d_threadCounts,
+    const uint8_t* d_maskPackedBuffer,
+    const uint64_t* d_alignedMaskPackedBuffer,
+    int32_t maskAlignmentByteOffset,
+    int32_t nQueries,
+    const int32_t* d_clusterOffsets,
+    int32_t nList,
+    int32_t bytesPerEntry) {
+    
+    // Given that each thread handles a single space on the cluster, 
+    // at max the kernel handles  
+    __shared__ int32_t d_clusterAccumScratchspace[DefaultThreadCount];
+    d_clusterAccumScratchspace[threadIdx.x] = 0;
+    __shared__ int32_t sharedStartingCluster;
+
+    // Gets the query the thread will be operating in
+    // Every query shares the same long counts, so threads are laid out query by query
+    const int64_t threadGlobalIdx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t queryLongCount = d_threadCounts[nList - 1];
+    // Clusters with no full longs were entirely counted by their edges
+    if (queryLongCount == 0) {
+        return;
+    }
+    const int32_t threadQueryIdx = threadGlobalIdx / queryLongCount;
+    const int32_t queryThreadIdx = threadGlobalIdx % queryLongCount;
+    const int32_t clusterIdx = threadQueryIdx >= nQueries ? nQueries * nList :
+        threadQueryIdx * nList + cub::UpperBound(d_threadCounts, nList, queryThreadIdx);
+    if (threadIdx.x == 0 ) {
+        sharedStartingCluster = clusterIdx;
+    }
+
+    // In this case, all threads must be out of bounds and 
+    // thus it is rather pointless to continue with kernel.
+    __syncthreads();
+    if (sharedStartingCluster >= nQueries * nList) {
+        return;
+    }
+
+    int32_t startingCluster = sharedStartingCluster;
+    if (clusterIdx < nQueries * nList) {
+
+        const int32_t queryIdx = clusterIdx / nList;
+        const int32_t queryByteOffset = 
+            queryIdx * bytesPerEntry + maskAlignmentByteOffset;
+
+        const int32_t listIdx = clusterIdx % nList;
+        const uint32_t clusterStartLongIdx = d_clusterOffsets[listIdx] >> 6;
+
+        // Thread counts are inclusive, so the cluster starts at the previous entry
+        const int32_t relativeThreadIdx = queryThreadIdx - (listIdx == 0 ? 0 : d_threadCounts[listIdx - 1]);
+        const int32_t result = __popcll(loadRowLong(
+            d_alignedMaskPackedBuffer, queryByteOffset, bytesPerEntry, clusterStartLongIdx + 1 + relativeThreadIdx));
+
+        auto clusterWarpGroup = cg::labeled_partition(cg::coalesced_threads(), clusterIdx);
+        int32_t warpClusterSum = cg::reduce(clusterWarpGroup, result, cg::plus<int32_t>());
+
+        // Clusters with no full longs are skipped, so a block can span more clusters than threads
+        if (clusterWarpGroup.thread_rank() == 0) {
+            if (clusterIdx - startingCluster < DefaultThreadCount) {
+                atomicAdd(&d_clusterAccumScratchspace[clusterIdx - startingCluster], warpClusterSum);
+            } else {
+                atomicAdd(&d_out[clusterIdx], warpClusterSum);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (startingCluster + threadIdx.x < nQueries * nList) {
+        atomicAdd(&d_out[startingCluster + threadIdx.x],
+            d_clusterAccumScratchspace[threadIdx.x]);
+    }
+}
+
+// Converts counts of inputs into percentages of total
+union LegalOutputs { int32_t count; float percentage; };
+struct LegalsPercentage {
+    LegalOutputs* d_clusterCounts;
+    const int32_t* d_clusterOffsets;
+    int32_t nList;
+
+    __device__ float operator()(int i) const {
+        float countF = static_cast<float>(d_clusterCounts[i].count);
+        float clusterSizeF = static_cast<float>(
+            d_clusterOffsets[i % nList + 1] - d_clusterOffsets[i % nList]);
+        return clusterSizeF > 0 ? countF / clusterSizeF : 0.0f;
+    }
+};
 
 struct ThreadWidthDivision {
     int32_t threadWidth{1};
@@ -295,29 +373,53 @@ std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
     auto extendedPromise = funnelStreams(blockingPromises);
     auto ret = std::make_shared<GpuPromiseData>(totalSize, extendedPromise);
     const cudaStream_t stream = extendedPromise.get();
-
-    // Gets best fitting number of blocks
-    static int32_t numBlocks = -1;
-
-    // TODO: May want to move out of hot loop
-    if (numBlocks == -1) {
-        // Fetches blocks to use 
-        int device, numSMs, blocksPerSM;
-        int threadsPerBlock = 256;
-        checkGpuStatus(cudaGetDevice(&device));
-        checkGpuStatus(cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, device));
-        checkGpuStatus(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocksPerSM, clusterLegalsKernel, threadsPerBlock, 0));
-        numBlocks = numSMs * blocksPerSM; 
+    if (nQueries == 0) {
+        finishGpuOperation(*ret, blockingPromises);
+        return ret;
     }
 
-    const int32_t blocksPerQuery = std::max(1,(nList + numBlocks - 1) / numBlocks);
-    const int32_t totalBlocks = blocksPerQuery * nQueries;
-    // One block per query, with the block's threads splitting the clusters.
-    clusterLegalsKernel<<<totalBlocks, 256, 0, stream>>>(
-        static_cast<float*>(ret->getData()), d_maskPackedBuffer, nQueries, bytesPerEntry,
-        d_clusterOffsets, d_clusterCounts, nList, blocksPerQuery);
+    //Gets data on mask alignment
+    const uint64_t* d_alignedMaskPackedBuffer = reinterpret_cast<uint64_t*>
+        (roundDown(reinterpret_cast<size_t>(d_maskPackedBuffer), sizeof(uint64_t)));
+    const int32_t maskAlignmentByteOffset = 
+        reinterpret_cast<size_t>(d_maskPackedBuffer) - 
+        reinterpret_cast<size_t>(d_alignedMaskPackedBuffer);
+
+    // Prepares for edge counts
+    int32_t* d_counts = static_cast<int32_t*>(ret->getData());
+    int32_t* d_threadCounts;
+    checkGpuStatus(cudaMallocAsync(
+        reinterpret_cast<void**>(&d_threadCounts), (nList + 1) * sizeof(int32_t), stream));
+    // The scan's finished block counter sits after the thread counts
+    uint32_t* d_finishedBlocks = reinterpret_cast<uint32_t*>(d_threadCounts + nList);
+    checkGpuStatus(cudaMemsetAsync(d_finishedBlocks, 0, sizeof(uint32_t), stream));
+    
+    const int32_t edgeCountBlocks = (nQueries * nList + DefaultThreadCount - 1) / DefaultThreadCount;
+    getEdgeCounts<<<edgeCountBlocks, DefaultThreadCount, 0, stream>>>(
+        d_counts, d_threadCounts, d_finishedBlocks,
+        bytesPerEntry, d_maskPackedBuffer, 
+        d_alignedMaskPackedBuffer,
+        maskAlignmentByteOffset, d_clusterOffsets,
+        nQueries, nList);
+    
+    // For now each thread simply handles an inner 64 bit block
+    const int32_t clusterLegalsThreads = ((bytesPerEntry * nQueries) + 7) / 8;
+    const int32_t clusterLegalsBlocks = (clusterLegalsThreads + DefaultThreadCount - 1) / DefaultThreadCount;
+    clusterLegalsKernel<<<clusterLegalsBlocks, DefaultThreadCount, 0, stream>>>(
+        d_counts, d_threadCounts,
+        d_maskPackedBuffer, d_alignedMaskPackedBuffer,
+        maskAlignmentByteOffset, nQueries, 
+        d_clusterOffsets, nList, bytesPerEntry
+    );
+    
+    // Turn accumulated counts into percentages
+    const auto first = thrust::counting_iterator<int>(0);
+    thrust::transform(thrust::cuda::par_nosync.on(stream), first, first + nList * nQueries,
+                    static_cast<float*>(ret->getData()),
+                    LegalsPercentage{static_cast<LegalOutputs*>(ret->getData()), d_clusterOffsets, nList});
+
     checkGpuStatus(cudaGetLastError());
+    checkGpuStatus(cudaFreeAsync(d_threadCounts, stream));
     finishGpuOperation(*ret, blockingPromises);
     return ret;
 }

@@ -614,14 +614,23 @@ inline GpuSpan<float> cluster_legals_preordered_packed_gpu_out_py (
     const GpuSpan<int32_t> cluster_offsets,
     const GpuSpan<int32_t> cluster_counts,
     int32_t n_list) {
-    
+    if (n_queries < 0 || n_docs <= 0 || n_list <= 0) {
+        throw py::value_error("invalid bitmap or cluster dimensions");
+    }
+    const auto& mask = mask_packed_buffer.getBuffer();
+    const auto& offsets = cluster_offsets.getBuffer();
+    const auto& counts = cluster_counts.getBuffer();
+    const size_t bytes_per_row = n_docs / 8 + (n_docs % 8 != 0);
+    if (mask.m_size != bytes_per_row * n_queries ||
+        offsets.m_size != static_cast<size_t>(n_list) + 1 ||
+        counts.m_size != static_cast<size_t>(n_list)) {
+        throw py::value_error("bitmap and cluster buffers do not match their dimensions");
+    }
 
     auto result = std::make_shared<GpuPromise>(cluster_legals_preordered_packed_gpu_impl(
-        detail::gatherPromises({&mask_packed_buffer, &cluster_offsets, &cluster_counts}),
-        static_cast<const uint8_t*>(mask_packed_buffer.getBuffer().m_data), n_queries, n_docs,
-        static_cast<const int32_t*>(cluster_offsets.getBuffer().m_data), 
-        static_cast<const int32_t*>(cluster_counts.getBuffer().m_data), 
-        n_list));
+        detail::gatherPromises({&mask, &offsets, &counts}),
+        mask_packed_buffer.getData(), n_queries, n_docs,
+        cluster_offsets.getData(), cluster_counts.getData(), n_list));
     return GpuSpan<float>(result->m_data->getData(), result->m_data->getSize() / sizeof(float), result);
 }
 

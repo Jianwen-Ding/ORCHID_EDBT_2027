@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from utils_cpp import get_top_rankings, gpu
+from utils_cpp import cluster_legals, cluster_legals_gpu, get_top_rankings, gpu
 
 
 class GpuRankingsTest(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +63,24 @@ class GpuRankingsTest(unittest.IsolatedAsyncioTestCase):
     async def test_empty_batch(self):
         await self.check_rankings(np.empty((0, 7), np.float32),
                                   np.empty((0, 7), np.float32), 3, False, 1.0)
+
+    async def test_cluster_legality_multiple_bitmap_rows(self):
+        self.upload(np.zeros(1, dtype=np.float32))
+        rng = np.random.default_rng(42)
+        for sizes in ([3, 5, 0, 56, 64, 451, 40985, 103],
+                      [192, *([0] * 510), 192],
+                      [192, *([0] * 8191), 192]):
+            with self.subTest(n_clusters=len(sizes)):
+                counts = np.array(sizes, dtype=np.int32)
+                offsets = np.array([0, *np.cumsum(counts)], dtype=np.int32)
+                n_docs = int(offsets[-1])
+                masks = rng.integers(0, 256, (3, (n_docs + 7) // 8), dtype=np.uint8)
+                bitmap = gpu.prep(masks)
+                gpu.upload(bitmap)
+                span, _ = cluster_legals_gpu(bitmap, offsets, counts, masks.shape[0], n_docs)
+                expected = cluster_legals(masks, offsets, counts)
+                actual = np.asarray(await span.collect_to_cpu()).reshape(expected.shape)
+                np.testing.assert_allclose(actual, expected)
 
 
 if __name__ == "__main__":
