@@ -25,6 +25,8 @@ class BuildIvfConfig(BaseModel):
     alpha: float = 0.0
     k: int = 10
     gpu: bool = False
+    # GPU runs batch like CPU runs (100 per batch) instead of the manuscript's 1
+    cpu_batching: bool = False
     gpu_device: int = 0
     gpu_build: bool = False
     log_base: str = "logs"
@@ -42,7 +44,7 @@ class BuildIvfConfig(BaseModel):
         )
         if self.sample_docs <= 0:
             raise ValueError("sample_docs must be positive")
-        batch_size_for(self.gpu, self.batch_size)
+        batch_size_for(self.gpu and not self.cpu_batching, self.batch_size)
         return self
 
 

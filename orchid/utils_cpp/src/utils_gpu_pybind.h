@@ -310,7 +310,6 @@ public:
 
     // >>> Pybind <<<
     GpuSpan<uint8_t> collectBufferAsync();
-    GpuSpan<uint8_t> collectBufferSync();
 
     PyFuture getStartTimeStamp();
     PyFuture getEndTimeStamp();
@@ -461,10 +460,6 @@ inline const T* GpuSpan<T>::getData() const {
 
 inline GpuSpan<uint8_t> GpuPromise::collectBufferAsync() {
     return GpuSpan<uint8_t>(m_data->getData(), m_data->getSize(), shared_from_this());
-}
-inline GpuSpan<uint8_t> GpuPromise::collectBufferSync() {
-    m_data->sync();
-    return collectBufferAsync();
 }
 inline PyFuture GpuPromise::getStartTimeStamp() {
     return detail::makeTimeStampFuture(m_data->getStartTimeStamp());
@@ -744,9 +739,6 @@ inline const GpuBuffer& GpuSpan<T>::getBuffer() const {
 inline GpuSpan<uint8_t> GpuPromise::collectBufferAsync() {
     throw std::runtime_error("GPU backend not compiled");
 }
-inline GpuSpan<uint8_t> GpuPromise::collectBufferSync() {
-    throw std::runtime_error("GPU backend not compiled");
-}
 inline PyFuture GpuPromise::getStartTimeStamp() {
     throw std::runtime_error("GPU backend not compiled");
 }
@@ -830,7 +822,6 @@ inline void addGpuModule(py::module_ &m) {
 
     py::class_<GpuPromise, std::shared_ptr<GpuPromise>>(m, "GpuPromise")
         .def("collect_buffer_async", &GpuPromise::collectBufferAsync)
-        .def("collect_buffer_sync", &GpuPromise::collectBufferSync)
         .def("get_start_time_stamp", &GpuPromise::getStartTimeStamp)
         .def("get_end_time_stamp", &GpuPromise::getEndTimeStamp)
         .def("make_stream_wait", &GpuPromise::makeStreamWait, py::arg("stream"));
