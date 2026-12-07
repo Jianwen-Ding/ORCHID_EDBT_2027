@@ -121,9 +121,9 @@ def format_sweep_summary(
         ("predicate_eval", "Predicate evaluation", "CPU"),
         ("mask_materialize", "Mask materialization", "GPU+H2D" if gpu else "CPU"),
         ("cluster_scoring", "Cluster score preparation" if gpu_cluster_ranking else "Cluster scoring",
-         "CPU+GPU" if gpu_cluster_ranking else "CPU"),
+         "GPU+H2D" if gpu_cluster_ranking else "CPU"),
         ("cluster_rank", "Cluster scoring / ranking" if gpu_cluster_ranking else "Cluster ranking",
-         "GPU+D2H" if gpu_cluster_ranking else "CPU"),
+         "GPU" if gpu_cluster_ranking else "CPU"),
         ("search_prep", "Search preparation", "CPU"),
         ("vector_search", "Vector search", device),
         ("other", "Other overhead", "CPU"),
@@ -161,8 +161,9 @@ def format_sweep_summary(
         lines.append("H2D = CPU to GPU; D2H = GPU to CPU.")
         lines.append("Mask materialization includes upload and GPU bitmap generation; the mask stays on GPU.")
         if gpu_cluster_ranking:
-            lines.append("Cluster preparation includes CPU distances, GPU selectivity, and transfers.")
-            lines.append("GPU scoring / ranking includes copying cluster IDs back to CPU.")
+            lines.append("Cluster preparation includes query / centroid upload, GPU distances, and GPU selectivity.")
+            lines.append("Cluster IDs and distances stay on GPU and are passed to FAISS directly.")
+        lines.append("Search preparation runs on CPU and is counted in Other overhead.")
     return "\n".join(lines)
 
 
