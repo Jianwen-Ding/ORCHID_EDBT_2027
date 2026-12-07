@@ -731,17 +731,44 @@ def handle_Index(the_class):
         else:
             assert I.shape == (n, k)
 
-        Iq = np.ascontiguousarray(Iq, dtype='int64')
-        assert Iq.shape == (n, self.nprobe)
+        # Iq and Dq may also be utils_cpp GPU spans (i64_gpu_span / float_gpu_span).
+        # They're used in place, so they must live on this index's GPU and be
+        # ordered before its default stream. Anything else (numpy arrays, torch
+        # tensors, ...) goes through numpy as before.
+        # FAISS reads n * params.nprobe entries when params are given
+        nprobe = params.nprobe if hasattr(params, 'nprobe') else self.nprobe
 
+        def gpu_span_ptr(span, name, dtype_prefix, cast):
+            type_name = type(span).__name__
+            if not type_name.endswith('_gpu_span'):
+                return None
+            if type_name != dtype_prefix + '_gpu_span':
+                raise TypeError(
+                    f"{name} GPU span must be {dtype_prefix}_gpu_span, got {type_name}")
+            if span.size != n * nprobe:
+                raise ValueError(
+                    f"{name} GPU span has {span.size} elements, expected n * nprobe = {n * nprobe}")
+            return cast(int(span.data_ptr))
+
+        Iq_ptr = gpu_span_ptr(Iq, 'Iq', 'i64', faiss.cast_integer_to_idx_t_ptr)
+        if Iq_ptr is None:
+            Iq = np.ascontiguousarray(Iq, dtype='int64')
+            assert Iq.shape == (n, self.nprobe)
+            Iq_ptr = swig_ptr(Iq)
+
+        Dq_ptr = None
         if Dq is not None:
-            Dq = np.ascontiguousarray(Dq, dtype='float32')
-            assert Dq.shape == Iq.shape
+            Dq_ptr = gpu_span_ptr(Dq, 'Dq', 'float', faiss.cast_integer_to_float_ptr)
+        if Dq_ptr is None:
+            if Dq is not None:
+                Dq = np.ascontiguousarray(Dq, dtype='float32')
+                assert Dq.shape == (n, self.nprobe)
+            Dq_ptr = swig_ptr(Dq)
 
         self.search_preassigned_c(
             n, swig_ptr(x),
             k,
-            swig_ptr(Iq), swig_ptr(Dq),
+            Iq_ptr, Dq_ptr,
             swig_ptr(D), swig_ptr(I),
             False,
             params

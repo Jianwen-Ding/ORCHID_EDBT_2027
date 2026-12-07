@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from . import _cluster_legals as _impl
+
+if TYPE_CHECKING:
+    import torch
 
 prepare_cluster_order = _impl.prepare_cluster_order
 reorder_mask = _impl.reorder_mask
@@ -124,24 +128,134 @@ def cluster_legals_gpu(
     return (percentage_span, end_stamp)
 
 
-def get_top_rankings(
+def upload_matrix_gpu(mat: torch.Tensor) -> gpu.float_gpu_span:
+    """Upload a 2D float32 CPU tensor to the GPU once, for reuse across mat_mul_gpu calls."""
+    import torch
+
+    if mat.device.type != "cpu":
+        raise ValueError("upload_matrix_gpu tensor must be on CPU")
+    if mat.dtype != torch.float32:
+        raise TypeError("upload_matrix_gpu tensor must be float32")
+    if mat.ndim != 2:
+        raise ValueError("upload_matrix_gpu tensor must be two-dimensional")
+    gpu.upload(span := gpu.prep(mat.detach().contiguous().numpy()))
+    return span
+
+
+def mat_mul_gpu (
+    mat_lhs: torch.Tensor,
+    mat_rhs: torch.Tensor | gpu.float_gpu_span,
+    rhs_shape: tuple[int, int] | None = None,
+) -> tuple[gpu.float_gpu_span, asyncio.Future, asyncio.Future]:
+    """
+    Does a matmul of a cpu tensor with a cpu tensor or an already uploaded gpu span.
+
+    Pass a span from upload_matrix_gpu as mat_rhs (with rhs_shape) to avoid
+    re-uploading a matrix that is reused across calls.
+
+    Returns resulting gpu tensor and the start and end time stamps of process.
+    """
+
+    import torch
+
+    rhs_uploaded = isinstance(mat_rhs, gpu.GpuBuffer)
+    if rhs_uploaded:
+        if rhs_shape is None:
+            raise ValueError("rhs_shape is required when mat_rhs is a gpu span")
+        rhs_rows, rhs_cols = (int(v) for v in rhs_shape)
+    else:
+        if mat_rhs.device.type != "cpu":
+            raise ValueError("mat_mul_gpu tensors must be on CPU")
+        if mat_rhs.dtype != torch.float32:
+            raise TypeError("mat_mul_gpu tensors must be float32")
+        if mat_rhs.ndim != 2:
+            raise ValueError("mat_mul_gpu tensors don't match dimensionally")
+        rhs_rows, rhs_cols = mat_rhs.shape
+
+    # Ensures tensor correctness
+    if mat_lhs.device.type != "cpu":
+        raise ValueError("mat_mul_gpu tensors must be on CPU")
+    if mat_lhs.dtype != torch.float32:
+        raise TypeError("mat_mul_gpu tensors must be float32")
+    if mat_lhs.ndim != 2 or mat_lhs.size(1) != rhs_rows:
+        raise ValueError("mat_mul_gpu tensors don't match dimensionally")
+
+    # Uploads matrices to the gpu
+    numpy_mat_lhs = mat_lhs.detach().contiguous().numpy()
+    if rhs_uploaded:
+        start_promise = gpu.upload(gpu_mat_lhs := gpu.prep(numpy_mat_lhs))
+        gpu_mat_rhs = mat_rhs
+    else:
+        numpy_mat_rhs = mat_rhs.detach().contiguous().numpy()
+        start_promise = gpu.upload(
+            gpu_mat_lhs := gpu.prep(numpy_mat_lhs),
+            gpu_mat_rhs := gpu.prep(numpy_mat_rhs))
+
+    # Get matrix dimensions and send actually do mat mul
+    lhs_rows = mat_lhs.size(0)
+    inner_dim = mat_lhs.size(1)
+    result_span = gpu.mat_mul(
+        gpu_mat_lhs, gpu_mat_rhs, lhs_rows, rhs_cols, inner_dim)
+
+    # Gets start and end of stamp
+    start_stamp = start_promise.get_start_time_stamp()
+    end_stamp = result_span.promise.get_end_time_stamp()
+
+    return (result_span, start_stamp, end_stamp)
+
+def predicate_log_scores_gpu(
     clustered_legals: gpu.float_gpu_span,
     cluster_dist: gpu.float_gpu_span,
     n_queries: int,
     n_list: int,
-    n_probe: int,
+    alpha_zeroed: bool,
     beta: float,
     eps: float = 1e-9,
-) -> tuple[asyncio.Future, asyncio.Future]:
-    """Return futures for CPU cluster IDs and the readback completion timestamp.
+) -> tuple[gpu.float_gpu_span, asyncio.Future]:
+    """Return a GPU span of routing scores and its completion timestamp.
 
-    The native CUDA ranking kernel is currently a stub.
+    Scores combine vector distance and beta*log(legality + eps). Empty
+    clusters score -inf except for plain IVF (alpha_zeroed and beta=0).
     """
-    return gpu.get_top_rankings(
+    score_span = gpu.predicate_log_scores(
         clustered_legals, cluster_dist, int(n_queries), int(n_list),
-        int(n_probe), float(beta), float(eps),
+        bool(alpha_zeroed), float(beta), float(eps),
     )
+    end_stamp = score_span.promise.get_end_time_stamp()
+    return (score_span, end_stamp)
 
+
+def record_time_stamp(stream: int) -> asyncio.Future:
+    """Return a future for the GPU time stamp at the current end of an external Cuda stream.
+
+    stream is an integer handle, e.g. from faiss.cast_cudastream_t_to_integer.
+    The stamp is taken once all work already queued on that stream has finished.
+    """
+    return gpu.record_time_stamp(int(stream))
+
+
+def get_top_scores(
+    cluster_scores: gpu.float_gpu_span,
+    cluster_dist: gpu.float_gpu_span,
+    n_queries: int,
+    n_list: int,
+    n_probe: int,
+    *,
+    exclude_invalid: bool = False,
+) -> tuple[gpu.i64_gpu_span, gpu.float_gpu_span, asyncio.Future]:
+    """
+    Return GPU spans of top-n_probe cluster IDs and their distances, and a timestamp.
+
+    IDs are int64 and ordered by descending score. Distances are gathered from
+    cluster_dist. Set exclude_invalid to mark probes with a score of -inf as -1.
+    Both spans stay on the GPU and can be passed to a GPU index's
+    search_preassigned as Iq and Dq once its stream waits on their promise.
+    """
+
+    return gpu.get_top_scores(
+        cluster_scores, cluster_dist, int(n_queries), int(n_list), int(n_probe),
+        bool(exclude_invalid),
+    )
 
 
 def cluster_legals(
@@ -218,7 +332,11 @@ __all__ = [
     "evaluate_predicate_conjunctions",
     "ids_to_bitmap",
     "log_scale",
-    "get_top_rankings",
+    "mat_mul_gpu",
+    "upload_matrix_gpu",
+    "get_top_scores",
+    "record_time_stamp",
+    "predicate_log_scores_gpu",
     "predicate_results_to_bitmap",
     "predicate_results_to_mask",
     "prepare_cluster_order",

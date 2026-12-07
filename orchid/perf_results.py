@@ -103,6 +103,7 @@ def format_sweep_summary(
     measured_passes: int,
     warmup: int,
     k: int,
+    gpu_cluster_ranking: bool = False,
 ) -> str:
     """Render measured results with explicit devices and actual batch sizes."""
     full_batches, tail = divmod(num_queries, batch_size)
@@ -115,11 +116,14 @@ def format_sweep_summary(
         actual_batch = str(batch_size)
     device = "GPU" if gpu else "CPU"
     sample_word = "batch" if result.timing_samples == 1 else "batches"
+    gpu_cluster_ranking = gpu and gpu_cluster_ranking
     stages = (
         ("predicate_eval", "Predicate evaluation", "CPU"),
-        ("mask_materialize", "Mask materialization", "GPU+copy" if gpu else "CPU"),
-        ("cluster_scoring", "Cluster scoring", "CPU"),
-        ("cluster_rank", "Cluster ranking", "CPU"),
+        ("mask_materialize", "Mask materialization", "GPU+H2D" if gpu else "CPU"),
+        ("cluster_scoring", "Cluster score preparation" if gpu_cluster_ranking else "Cluster scoring",
+         "GPU+H2D" if gpu_cluster_ranking else "CPU"),
+        ("cluster_rank", "Cluster scoring / ranking" if gpu_cluster_ranking else "Cluster ranking",
+         "GPU" if gpu_cluster_ranking else "CPU"),
         ("search_prep", "Search preparation", "CPU"),
         ("vector_search", "Vector search", device),
         ("other", "Other overhead", "CPU"),
@@ -154,7 +158,12 @@ def format_sweep_summary(
         "Setup and warmup are excluded from these query timings.",
     ])
     if gpu:
-        lines.append("GPU+copy includes upload and copying the mask back to CPU.")
+        lines.append("H2D = CPU to GPU; D2H = GPU to CPU.")
+        lines.append("Mask materialization includes upload and GPU bitmap generation; the mask stays on GPU.")
+        if gpu_cluster_ranking:
+            lines.append("Cluster preparation includes query upload, GPU distances, and GPU selectivity (centroids are uploaded once during setup).")
+            lines.append("Cluster IDs and distances stay on GPU and are passed to FAISS directly.")
+        lines.append("Search preparation runs on CPU and is counted in Other overhead.")
     return "\n".join(lines)
 
 

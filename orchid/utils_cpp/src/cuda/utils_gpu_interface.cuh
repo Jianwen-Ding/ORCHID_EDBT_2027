@@ -12,25 +12,50 @@
 #include <variant>
 #include <functional>
 #include <vector>
+#include <cublas_v2.h>
 
-// cluster_legals_gpu_kernel implements the cuda logic that pybind interfaces with.
+class CublasCapsule {
+private:
+    cublasHandle_t m_handle;
+
+public:
+    CublasCapsule();
+    ~CublasCapsule();
+
+    cublasHandle_t getHandle() const;
+};
+
+cublasHandle_t getCublasHandle();
 
 inline void checkGpuStatus(cudaError_t status) {
     if (status != cudaSuccess) {
         throw std::runtime_error(cudaGetErrorString(status));
     }
 }
+inline void checkCublasStatus(cublasStatus_t status) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(cublasGetStatusName(status));
+    }
+}
 
-inline int GpuAlignment = 16;
+inline constexpr int32_t GpuAlignment = 16;
 
-inline size_t round(size_t number, int roundedNumber) {
+inline size_t roundUp(size_t number, int32_t roundedNumber) {
     number = (number + roundedNumber - 1);
     number /= roundedNumber;
     number *= roundedNumber;
     return number;
 }
-inline size_t roundToAlignment(size_t number) {
-    return round(number, GpuAlignment);
+inline size_t roundUpToAlignment(size_t number) {
+    return roundUp(number, GpuAlignment);
+}
+__device__ __host__ inline size_t roundDown(size_t number, int32_t roundedNumber) {
+    number /= roundedNumber;
+    number *= roundedNumber;
+    return number;
+}
+__device__ __host__ inline size_t roundDownToAlignment(size_t number) {
+    return roundDown(number, GpuAlignment);
 }
 
 // Shared handle to a cuda stream. copies refer to the same stream.
@@ -85,6 +110,9 @@ public:
     void makeStreamWait(int64_t stream) const;
 };
 
+// Funnels a number of promises into a single GPU stream.
+StreamCapsule funnelStreams(const std::vector<const PromiseData*>& promises);
+
 // Owns pinned Cpu data that may be in transit from the Gpu.
 class ReadbackPromiseData : public PromiseData {
 public:
@@ -127,35 +155,6 @@ public:
     float getTimeStamp() const;
 };
 
-std::shared_ptr<GpuPromiseData> predicate_results_to_bitmap_gpu_impl (
-    std::vector<const PromiseData*> blockingPromises,
-    const uint32_t* d_postingLists,
-    const int32_t* d_postingSizes,
-    const int32_t* d_postingQueries,
-    const uint8_t* d_denseMasks,
-    const int64_t* h_denseMaskQueries,
-    int32_t nQueries,
-    int32_t nDocs,
-    int32_t postingCount,
-    int32_t denseMaskCount,
-    int64_t postingEntries);
-
-
-std::shared_ptr<GpuPromiseData> cluster_legals_preordered_packed_gpu_impl (
-    std::vector<const PromiseData*> blockingPromises,
-    const uint8_t* d_maskPackedBuffer,
-    int32_t nQueries,
-    int32_t nDocs,
-    const int32_t* d_clusterOffsets,
-    const int32_t* d_clusterCounts,
-    int32_t nList);
-
-std::shared_ptr<const ReadbackPromiseData> get_top_rankings_gpu_impl (
-    std::vector<const PromiseData*> blockingPromises,
-    const float* d_clusteredLegals,
-    const float* d_clusterDist,
-    int32_t nQueries,
-    int32_t nList,
-    int32_t nProbe,
-    float beta,
-    float eps);
+// Records a time stamp at the current end of an external stream (e.g. FAISS's).
+// To avoid having raw pointer type in python, integer is use as handle on Cuda stream.
+TimeStampData recordTimeStamp(int64_t stream);

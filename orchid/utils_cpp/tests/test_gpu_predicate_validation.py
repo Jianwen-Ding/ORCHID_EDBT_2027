@@ -15,7 +15,7 @@ class GpuPredicateValidationTest(unittest.TestCase):
                 with self.subTest(dtype=dtype, values=values):
                     expected = sum(value.size for value in values) if isinstance(values, list) else values.size
                     try:
-                        span = gpu.gpu_prep(values)
+                        span = gpu.prep(values)
                         self.assertEqual(span.size, expected)
                         promise = gpu.upload(span)
                     except RuntimeError as error:
@@ -35,7 +35,7 @@ class GpuPredicateValidationTest(unittest.TestCase):
         values.update(changes)
         mask_queries = values.pop("dense_mask_queries")
         try:
-            spans = [gpu.gpu_prep(value) for value in values.values()]
+            spans = [gpu.prep(value) for value in values.values()]
             promise = gpu.upload(*spans)
         except RuntimeError as error:
             if "GPU backend not compiled" in str(error):

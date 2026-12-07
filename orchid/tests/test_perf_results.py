@@ -13,6 +13,7 @@ from perf_results import (
     ORCHID_TIMING_STAGES,
     Measurement,
     SweepResult,
+    format_sweep_summary,
     recall_at_k,
     require_iteration_agreement,
     require_measurement_convergence,
@@ -46,6 +47,41 @@ class AsyncMeasurementTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PerfResultsTest(unittest.TestCase):
+    def test_summary_devices_follow_gpu_routing_and_ivf_fallback(self) -> None:
+        result = SweepResult(
+            parameter=16, recall=0.75, qps=1000.0, timing_samples=2,
+            timing_summary={
+                f"{stage}_{stat}_ms": 1.0
+                for stage in CLUSTER_TIMING_STAGES for stat in ("median", "p95")
+            },
+        )
+        for gpu, gpu_ranking in ((False, False), (True, True), (True, False)):
+            with self.subTest(gpu=gpu, gpu_ranking=gpu_ranking):
+                summary = format_sweep_summary(
+                    result, method="orchid" if gpu_ranking else "ivf", dataset="sift12",
+                    gpu=gpu, gpu_build=False, num_queries=17, batch_size=16,
+                    measured_passes=1, warmup=0, k=10,
+                    gpu_cluster_ranking=gpu_ranking,
+                )
+                rows = {line.split("  ")[0]: line for line in summary.splitlines()}
+                self.assertIn("GPU+H2D" if gpu else "CPU", rows["Mask materialization"])
+                if gpu_ranking:
+                    self.assertIn("GPU+H2D", rows["Cluster score preparation"])
+                    self.assertEqual(rows["Cluster scoring / ranking"].split()[4], "GPU")
+                    self.assertIn("stay on GPU and are passed to FAISS directly", summary)
+                    self.assertNotIn("GPU+D2H", summary)
+                    self.assertNotIn("copying cluster IDs back to CPU", summary)
+                else:
+                    self.assertIn("CPU", rows["Cluster scoring"])
+                    self.assertIn("CPU", rows["Cluster ranking"])
+                    self.assertNotIn("GPU+D2H", summary)
+                self.assertIn("GPU" if gpu else "CPU", rows["Vector search"])
+                self.assertNotIn("copying the mask back to CPU", summary)
+                if gpu:
+                    self.assertIn("the mask stays on GPU", summary)
+                else:
+                    self.assertNotIn("H2D", summary)
+
     def test_public_timing_stage_vocabularies(self) -> None:
         self.assertEqual(
             BASELINE_TIMING_STAGES,

@@ -44,13 +44,19 @@ from src.build_ivf_config import BuildIvfConfig, load_build_ivf_config
 from src.dataset_config import DatasetConfig, load_dataset_config
 from progress import Progress
 from utils_cpp import (
-    gpu,
     cluster_legals,
     cluster_legals_gpu,
-    get_top_rankings,
+    predicate_log_scores_gpu,
+    mat_mul_gpu,
+    upload_matrix_gpu,
+    get_top_scores,
+    record_time_stamp,
     prepare_cluster_order,
     topk_small,
 )
+
+# Mirrors MaxGpuRankingLists in utils_cpp/src/cuda/cluster_legals_gpu_kernel.cuh
+GPU_RANKING_MAX_LISTS = 12288
 
 torch.set_num_threads(32)
 torch.set_num_interop_threads(1)
@@ -252,6 +258,10 @@ async def main():
 
     use_gpu = args.gpu
     use_gpu_build = args.gpu_build
+    if use_gpu:
+        # The mask and probes are handed to FAISS on the GPU, so the CPU-side
+        # search prep isn't timed as its own stage for GPU runs
+        timing_stages = tuple(stage for stage in timing_stages if stage != "search_prep")
     flat = args.val_flat
 
     iters = args.iterations
@@ -283,9 +293,10 @@ async def main():
     if warmup < 0:
         raise ValueError("warmup must be non-negative")
 
+    alpha_zeroed = args.alpha == 0.0
     beta = args.beta
     method = (
-        "pre-filter" if flat else "orchid" if args.alpha != 0.0
+        "pre-filter" if flat else "orchid" if not alpha_zeroed
         else "orchid-p" if beta != 0.0 else "ivf"
     )
     vec_zarr = dataset.vec_zarr
@@ -351,7 +362,7 @@ async def main():
 
     with task("Clustering setup (total)", verbose=True):
         svd_mask = None
-        if args.sig_dims > 0 and args.alpha != 0.0:
+        if args.sig_dims > 0 and not alpha_zeroed:
             svd_mask = load_svd_mask(
                 pred_zarr, sample_queries=args.sample_queries, task=task
             )
@@ -379,6 +390,14 @@ async def main():
 
     with task("Process centroids", verbose=True):
         n_lists, _ = centroids.shape
+        # GPU top-k handles at most 12288 lists (MaxGpuRankingLists in utils_cpp).
+        # Plain IVF falls back to CPU ranking past that; predicate scoring needs the GPU.
+        gpu_ranking = use_gpu and not args.val_flat and n_lists <= GPU_RANKING_MAX_LISTS
+        if (use_gpu and not args.val_flat and not gpu_ranking
+                and (args.alpha != 0.0 or args.beta != 0.0)):
+            raise ValueError(
+                f"GPU cluster ranking supports at most {GPU_RANKING_MAX_LISTS} lists, "
+                f"got {n_lists}; use alpha=0 and beta=0, fewer lists, or a CPU run")
         centroids = centroids[:, :d].astype("float32")
         centroids /= np.linalg.norm(centroids, axis=1, keepdims=True)
         queries /= np.linalg.norm(queries, axis=1, keepdims=True)
@@ -448,6 +467,10 @@ async def main():
         centroids = np.ascontiguousarray(centroids)
         queries_t = torch.from_numpy(queries)
         centroids_t = torch.from_numpy(centroids[:, :d])
+        if gpu_ranking:
+            # Centroids are fixed, so upload their transpose once rather than per batch
+            centroids_t_gpu = upload_matrix_gpu(centroids_t.T)
+            centroids_t_gpu_shape = tuple(centroids_t.T.shape)
     with task("Allocate predicate bitmap buffer", verbose=True):
         bytes_per_query = (n + 7) // 8
         predicate_bitmap = np.empty((B, bytes_per_query), dtype=np.uint8)
@@ -551,12 +574,20 @@ async def main():
 
                 if not args.val_flat:
                     stage_start = perf_counter()
+                    # Gets the distances of queries from cluster centers
                     qi_t = queries_t[rows]
-                    cluster_dis = qi_t @ centroids_t.T
+                    if gpu_ranking:
+                        cluster_dis, matmul_start_stamp, matmul_end_stamp = mat_mul_gpu(
+                            qi_t, centroids_t_gpu, centroids_t_gpu_shape)
+                        scoring_stamp = matmul_end_stamp
+                    else:
+                        cluster_dis = qi_t @ centroids_t.T
 
-                    # Create GPU Alternative here (Bitmap -> Cluster percentage legal)
-                    if args.alpha != 0.0 or beta != 0.0:
-                        if use_gpu:
+                    use_predicate_scores = not alpha_zeroed or beta != 0.0
+                    # Gets the percentage of legal documents in each cluster
+                    # Bitmap -> Cluster percentage legal
+                    if use_predicate_scores:
+                        if gpu_ranking:
                             out_legals_batch_span, _ = cluster_legals_gpu(
                                 mi,
                                 offsets,
@@ -564,9 +595,6 @@ async def main():
                                 size,
                                 n,
                             )
-                            out_legals_batch[:size] = np.asarray(
-                                await out_legals_batch_span.collect_to_cpu()
-                            ).reshape(size, n_lists)
                         else:
                             cluster_legals(
                                 mi,
@@ -575,23 +603,17 @@ async def main():
                                 out=out_legals_batch[:size],
                                 threads=0,
                             )
-                    # Ideally pull cpu from gpu here
-                    if use_gpu:
-                        if args.alpha != 0.0 or beta != 0.0:
-                            gpu.upload(cluster_dist_span := gpu.prep(
-                                np.ascontiguousarray(cluster_dis.cpu().numpy(), dtype=np.float32)
-                            ))
-                            rankings_future, end_predicate_stamp = get_top_rankings(
-                                out_legals_batch_span, cluster_dist_span,
-                                size, n_lists, n_probe, beta,
+
+                    # Combines legal percentages and cluster distances from queries
+                    if gpu_ranking:
+                        cluster_scores = cluster_dis
+                        if use_predicate_scores:
+                            cluster_scores, scoring_stamp = predicate_log_scores_gpu(
+                                out_legals_batch_span, cluster_dis,
+                                size, n_lists, alpha_zeroed, beta, eps=0.0
                             )
-                            rankings_adj = torch.from_numpy(np.asarray(
-                                await rankings_future
-                            ).reshape(size, n_probe))
-                        else:
-                            rankings_adj = select_topk(cluster_dis)
                     else:
-                        if args.alpha != 0.0 or beta != 0.0:
+                        if use_predicate_scores:
                             pred_term = predicate_log_scores(
                                 out_legals_batch[:size],
                                 beta,
@@ -604,26 +626,38 @@ async def main():
                             cluster_scores = cluster_dis
                         cluster_scoring_time = perf_counter() - stage_start
 
+                    # Gets the top probed clusters and formats them to be used by FAISS
+                    if gpu_ranking:
+                        # Iq and Dq stay on the GPU and are passed to FAISS directly
+                        Iq, Dq, ranking_stamp = get_top_scores(
+                            cluster_scores, cluster_dis, size, n_lists, n_probe,
+                            exclude_invalid=use_predicate_scores,
+                        )
+                        stage_start = perf_counter()
+                    else:
+                        stage_start = perf_counter()
                         rankings_adj = select_topk(cluster_scores)
-
-                    stage_start = perf_counter()
-                    cluster_rank_time = perf_counter() - stage_start
-
-                    stage_start = perf_counter()
-                    Dq_t = torch.gather(cluster_dis, 1, rankings_adj)
-                    Iq = np.ascontiguousarray(rankings_adj.cpu().numpy())
-                    if args.alpha != 0.0 or beta != 0.0:
-                        Iq = exclude_empty_probes(Iq, out_legals_batch[:size])
-                    Dq = np.ascontiguousarray(Dq_t.cpu().numpy())
+                        Dq_t = torch.gather(cluster_dis, 1, rankings_adj)
+                        cluster_rank_time = perf_counter() - stage_start
+                        stage_start = perf_counter()
+                        Iq = np.ascontiguousarray(rankings_adj.cpu().numpy())
+                        if use_predicate_scores:
+                            Iq = exclude_empty_probes(Iq, out_legals_batch[:size])
+                        Dq = np.ascontiguousarray(Dq_t.cpu().numpy())
                 else:
                     cluster_scoring_time = cluster_rank_time = 0.0
                     stage_start = perf_counter()
 
+                # Formats bitmask to be used as an argument for FAISS
                 if use_gpu:
+                    # directly plugs in gpu pointers to arguments without copying 
                     bitmask = faiss.IDBitmaskArray(mi, size, bytes_per_query, n)
                     params.selBitMask = bitmask
-                    mi.promise.make_stream_wait(faiss.cast_cudastream_t_to_integer(
-                        _gpu_resources.getDefaultStream(args.gpu_device)))
+                    faiss_stream = faiss.cast_cudastream_t_to_integer(
+                        _gpu_resources.getDefaultStream(args.gpu_device))
+                    mi.promise.make_stream_wait(faiss_stream)
+                    if gpu_ranking:
+                        Iq.promise.make_stream_wait(faiss_stream)
                     bytes_per_bitmap, debug_nq = bytes_per_query, size
                 else:
                     sel = faiss.IDSelector2DBitmap(mi)
@@ -644,13 +678,19 @@ async def main():
                         flush=True,
                     )
 
+                # Finally gathers all prepped work and 
+                # Stamps FAISS's stream around the search to get its GPU time
+                if use_gpu:
+                    search_start_stamp = record_time_stamp(faiss_stream)
                 if not args.val_flat:
                     _, indices = index.search_preassigned(
                         qi, rk, Iq, Dq, params=params
                     )
                 else:
                     _, indices = index.search(qi, rk, params=params)
+                
                 if use_gpu:
+                    search_end_stamp = record_time_stamp(faiss_stream)
                     _gpu_resources.syncDefaultStreamCurrentDevice()
                 if debug:
                     print("debug: search_preassigned done", flush=True)
@@ -662,10 +702,26 @@ async def main():
 
                 batch_total_time = perf_counter() - batch_start
 
+                # After search has been finished, all gpu events have been finished and
+                # we are now safe to await for time stamps
                 if use_gpu:
-                    mask_materialize_time = (await materialize_results_stamp) - (await start_stamp) 
-                    # Convert to seconds
-                    mask_materialize_time = mask_materialize_time / 1000
+                    materialized_at = await materialize_results_stamp
+                    mask_materialize_time = (materialized_at - (await start_stamp)) / 1000
+                    vector_search_time = ((await search_end_stamp) - (await search_start_stamp)) / 1000
+                    if gpu_ranking:
+                        scored_at = await scoring_stamp
+                        ranked_at = await ranking_stamp
+                        matmul_start = await matmul_start_stamp
+                        matmul_end = await matmul_end_stamp
+                        # Matmul (query upload + GEMM) can overlap bitmap materialization on a
+                        # separate stream, so count it in full, plus any scoring work after both.
+                        cluster_scoring_time = (
+                            max(0.0, matmul_end - matmul_start)
+                            + max(0.0, scored_at - max(materialized_at, matmul_end))
+                        ) / 1000
+                        # Top-k waits only on the scores (which already wait on the mask when
+                        # predicate scores are used), so measure it from scored_at.
+                        cluster_rank_time = max(0.0, ranked_at - scored_at) / 1000
 
                 if record:
                     accounted_components = [
@@ -673,8 +729,10 @@ async def main():
                         mask_materialize_time,
                         cluster_scoring_time,
                         cluster_rank_time,
-                        search_prep_time,
                     ]
+                    # GPU runs leave the CPU-side search prep in other overhead
+                    if not use_gpu:
+                        accounted_components.append(search_prep_time)
                     accounted_components.append(vector_search_time)
                     other_time = max(
                         batch_total_time - sum(accounted_components), 0.0
@@ -766,6 +824,7 @@ async def main():
                     num_queries=num_queries, batch_size=B,
                     measured_passes=len(measurement.iteration_qps),
                     warmup=warmup, k=k,
+                    gpu_cluster_ranking=gpu_ranking,
                 ),
                 flush=True,
             )

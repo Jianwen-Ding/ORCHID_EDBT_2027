@@ -11,7 +11,7 @@ from utils_cpp import gpu
 class GpuPredicateBitmapTest(unittest.IsolatedAsyncioTestCase):
     def upload(self, values, separate_uploads=False):
         try:
-            spans = [gpu.gpu_prep(value) for value in values]
+            spans = [gpu.prep(value) for value in values]
             if separate_uploads:
                 for span in spans:
                     gpu.upload(span)
