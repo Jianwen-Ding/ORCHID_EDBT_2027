@@ -6,6 +6,7 @@ platforms = ["linux-64"]
 
 [tasks]
 prepare-sift12 = "python scripts/prepare_sift12.py"
+prepare-yfcc = "python scripts/prepare_yfcc.py"
 build-faiss = "python scripts/build_faiss.py"
 build-baselines = "python orchid/baseline_adapters/build_adapters.py"
 check-baseline-sources = "python orchid/baseline_adapters/build_adapters.py --check-sources --no-fetch"

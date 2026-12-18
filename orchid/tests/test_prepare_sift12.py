@@ -4,9 +4,9 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+from pathlib import Path
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import h5py
@@ -131,11 +131,11 @@ class PrepareSift12Test(unittest.TestCase):
 
     def test_failed_generation_does_not_publish_partial_stores(self):
         destination = self.root / "output"
-        with (
-            patch.object(prep, "write_stores", side_effect=RuntimeError("interrupted")),
-            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        with patch.object(
+            prep, "write_stores", side_effect=RuntimeError("interrupted")
         ):
-            prep.prepare(destination, self.source)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                prep.prepare(destination, self.source)
         self.assertEqual(list(destination.iterdir()), [])
 
     def test_wrong_source_rejected_before_writing(self):
@@ -157,11 +157,9 @@ class PrepareSift12Test(unittest.TestCase):
 
     def test_bad_download_is_not_cached(self):
         destination = self.root / "raw/download.hdf5"
-        with (
-            patch.object(prep, "urlopen", return_value=io.BytesIO(b"incomplete")),
-            self.assertRaisesRegex(ValueError, "SHA-256 mismatch"),
-        ):
-            prep.download(destination)
+        with patch.object(prep, "urlopen", return_value=io.BytesIO(b"incomplete")):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                prep.download(destination)
         self.assertEqual(list(destination.parent.iterdir()), [])
 
     def test_incomplete_rerun_is_not_reported_complete(self):

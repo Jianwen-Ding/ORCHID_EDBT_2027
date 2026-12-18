@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import tempfile
 from pathlib import Path
+import tempfile
 from urllib.request import Request, urlopen
 
 import h5py

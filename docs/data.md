@@ -1,6 +1,6 @@
 # Evaluation input specification
 
-SIFT-12 has a download and preparation recipe below. Other YAML files describe
+SIFT-12 and YFCC-10M have download and preparation recipes below. Other YAML files describe
 existing paper workloads and require externally prepared inputs.
 
 Paths in `orchid/config/dataset/*.yaml` are resolved from `orchid/` by the
@@ -117,4 +117,58 @@ Preparation regression tests (tiny synthetic files, no network or GPU):
 
 ```bash
 pixi run python -m unittest discover -s orchid/tests -p test_prepare_sift12.py -v
+```
+
+## Prepare YFCC-10M
+
+After `pixi install`, run from the repository root:
+
+```bash
+pixi run prepare-yfcc
+pixi run benchmark orchid yfcc -- --num_queries 10000
+pixi run benchmark orchid yfcc_single -- --num_queries 10000
+```
+
+Build native FAISS before benchmarking. Preparation is CPU-only and uses the
+[BigANN 2023 filtered-track inputs](https://github.com/harsha-simhadri/big-ann-benchmarks/blob/main/benchmark/datasets.py#L3613-L3656)
+(YFCC-10M + CLIP, CC BY 4.0 per the [competition organizers](https://big-ann-benchmarks.com/)).
+The script verifies SHA-256 for the two vector files and two sparse metadata files.
+The filenames containing `private` are the historical competition split and
+are published by the organizers. No input or generated data is bundled here.
+To reuse an existing download, use `pixi run prepare-yfcc --raw-dir /path/to/yfcc100M`.
+
+The root `data/` directory receives `yfcc10m.zarr` and `yfcc10m_single.zarr`.
+Each store contains `train`, `test`, `pred_mask`, and `neighbors` and preserves
+the 10M original document IDs. The conjunction workload takes the first 11,024
+queries in source order. The single-tag workload takes the first 11,024 one-tag
+queries from the full 100,000-query pool, also in source order. In each store,
+rows 0–511 are for fitting, 512–1,023 for validation, and 1,024–11,023 for the
+10,000 held-out test queries. For graph baselines, use `--num-queries 10000`.
+
+The converter casts uint8 vectors to FP32 and L2-normalizes, without subtracting
+a mean. Exact top-10 ground truth ranks only documents that satisfy the query's
+conjunction, by normalized inner product, with ascending external IDs breaking
+equal scores and `-1` padding when fewer than 10 qualify. It does not use BigANN's
+provided raw-vector neighbor tables. The historical neighbor tables are not
+bundled, so exact ties can reorder and FP32 rounding can change membership at
+the top-10 boundary. Predicate masks are chunked offline oracles; measured search builds predicates from the sparse metadata. There is
+no materialized `pred_mt`; calibration can transpose the needed slice in memory.
+
+Allow disk space for the two finished compressed stores, raw files and
+approximately 7.7 GB of temporary normalized vectors. Each dense mask is
+110.24 GB before compression. The converter writes each mask in blocks.
+It stages results, writes a completion
+marker last, and refuses to overwrite existing stores without a matching
+marker. Use a fresh output directory after an interrupted final publication
+or when upgrading from the earlier, shorter YFCC traces. You can reuse the
+original downloads with `--raw-dir`.
+
+If using `--output-dir`, point the repository's `data` symlink or a custom
+dataset YAML to the new stores. Sparse metadata is preserved under
+`<output-dir>/raw/yfcc100M`; set `ORCHID_ASSET_ROOT` to the parent of
+`<output-dir>` when that directory is named `data`, or arrange the metadata as
+shown above. Use fresh benchmark caches after changing inputs.
+
+```bash
+pixi run python -m unittest discover -s orchid/tests -p test_prepare_yfcc.py -v
 ```

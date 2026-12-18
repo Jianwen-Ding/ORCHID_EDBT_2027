@@ -44,6 +44,11 @@ differences), seed-42 predicates, and exact stored neighbor IDs. See
 [preparation details](docs/data.md#prepare-sift-12) for disk requirements,
 existing downloads, custom output directories, and the bundled reference data.
 
+For YFCC-10M, run `pixi run prepare-yfcc`. It prepares both conjunction and
+single-tag workloads from checksum-pinned BigANN inputs. See
+[YFCC preparation details](docs/data.md#prepare-yfcc-10m) for benchmark commands
+and disk requirements.
+
 Other workloads still require external stores and metadata described in
 [the input specification](docs/data.md). For an existing asset directory:
 
