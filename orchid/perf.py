@@ -141,6 +141,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use GPU for vector search",
     )
     parser.add_argument(
+        "--cpu_batching",
+        action="store_true",
+        help="With --gpu, batch queries like CPU runs (100 per batch) instead of the "
+        "manuscript's 1, so batches per pass match CPU runs",
+    )
+    parser.add_argument(
         "--gpu-device",
         type=int,
         default=0,
@@ -269,7 +275,8 @@ async def main():
     if use_gpu and flat:
         raise ValueError("GPU pre-filter/flat search is not supported")
 
-    B = batch_size_for(use_gpu, args.batch_size)
+    # --cpu_batching gives GPU runs the CPU batch size so batches per pass match CPU runs
+    B = batch_size_for(use_gpu and not args.cpu_batching, args.batch_size)
     args.batch_size = B
     if iters <= 0:
         raise ValueError("iterations must be positive")
